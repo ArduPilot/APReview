@@ -826,8 +826,8 @@ a page waits until the page is up. What goes where:
 
 | page | what |
 |---|---|
-| `DevCallReviews/<label>/devcall_pr_reviews.html` | each label's PRs; `DevCallReviews/<YYYY_MM_DD>/<label>/` keeps a dated copy, for a dev-call label the date of its next call |
-| `DevCallReviews/followups/<stamp>/devcall_pr_reviews.html` | one followup run's re-reviews |
+| `DevCallReviews/<label>/devcall_pr_reviews.html` | each label's PRs; `DevCallReviews/<YYYY_MM_DD>/<label>/` keeps a dated copy, for a dev-call label the date of its next call; AIReview only on a call day (Tuesday or Wednesday) |
+| `DevCallReviews/followups/devcall_pr_reviews.html` | the PRs in the followup window, updated in place; the older `followups/<stamp>/` pages, one per run, are frozen |
 | `<REVIEW_RETAINED_PREFIX>/<owner>/<repo>/<n>/index.html` | a PR reviewed by name (default prefix `PRReviews`) |
 | `UserReviews/<author>.html` | an author sweep |
 | `RsyncReviews/index.html` | the rsync target |

@@ -643,12 +643,14 @@ alone are insufficient.
 Destinations: label latest; per-label archive
 `DevCallReviews/<DATE>/<label>/devcall_pr_reviews.html`, dates frozen at run
 creation (upcoming Tuesday/Wednesday for the call labels, Canberra today
-for AIReview); followups under `DevCallReviews/followups/<DATE_TIME>/`;
+for AIReview on a call day only); one followup page,
+`DevCallReviews/followups/devcall_pr_reviews.html` (before R3, one per run under
+`followups/<DATE_TIME>/`);
 per-PR pages, author pages and `RsyncReviews/index.html`. Every postable
 bundle also includes a retained generation page at
 `PRReviews/<owner>/<repo>/<n>/<gen>.html`, rendered solely from that bundle
-and always included in its complete intent list. An empty followup
-publishes nothing; an empty author or rsync run preserves the useful page.
+and always included in its complete intent list. An empty followup only
+takes PRs that left its window off the followup page; an empty author or rsync run preserves the useful page.
 Before sending a comment, take all required page regions in sorted,
 deduplicated order, retaining those locks through the GitHub call. Each
 listing page must have its own settled publish receipt; only the retained

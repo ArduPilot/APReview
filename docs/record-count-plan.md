@@ -226,6 +226,27 @@ inherited intents per generation at 3*D* + 4 + *L*; it does not bring that
 number down to 6.
 *Check:* new pages per day, membership rows per day, intents per new bundle.
 
+*Done (decided by tridge, 2026-11-26):*
+- One followup page, `DevCallReviews/followups/devcall_pr_reviews.html`,
+  updated in place; no per-run snapshots. It lists the open PRs in the
+  followup window that we commented on. A followup that drops a PR (closed,
+  draft, no told head) marks its row removed; a listed PR that has left the
+  window is taken off by a `dropped` projection from the controller (none
+  when a commenter search failed). A run with nothing to review still
+  projects onto this page, so unchanged PRs merge without a journal. The
+  dated landing pages link it once it has been uploaded.
+- AIReview gets a dated copy only on a call day: a Canberra weekday of a
+  known dev call (Tuesday for DevCallTopic, Wednesday for DevCallEU), dated
+  that day. Custom labels keep their daily copy.
+- Step 11's predicate, as built (`review_store.frozen`): a page is frozen
+  for a generation if it is a `followups/<stamp>/` page, a dated page or
+  landing dated before the generation's run date, or an AIReview copy dated
+  off a call day. `inherited()` and `_promote()` skip frozen pages, before
+  the comment's dependencies are built. The stable followup page is never
+  frozen, and the 30-day expiry (step 15, not built) must skip it. Old
+  pages are not deleted or rewritten; entries already journalled or queued
+  for them still drain.
+
 ### R4: page maintenance as durable page state, not deliveries
 
 This replaces the per-(operation, PR, page) projection and publish entries,

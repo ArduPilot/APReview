@@ -293,6 +293,10 @@ unreceipted in any chain targets it.
 *Check:* intents per new bundle no longer grow with PR age; publishes per
 generation in metrics; a test that a new generation does not queue a publish
 to yesterday's dated page and that its comment does not depend on one.
+*Restated for R3 (`record-count-plan.md`), as built:* the per-run pages are
+`followups/<stamp>/`; the one followup page `followups/devcall_pr_reviews.html`
+is never frozen. An AIReview copy dated off a call day is frozen too. The
+filter is `review_store.frozen`; no `frozen.json` is written yet.
 
 ### Step 12: generation evidence retention, chain index
 
