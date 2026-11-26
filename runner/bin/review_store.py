@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -117,6 +118,38 @@ def review_key(inputs):
     if inputs.get("presentation"):
         key.append(inputs["presentation"])
     return digest(key)
+
+
+# The dev calls, by weekday in Canberra time (Monday is 0). A call day is a
+# weekday of any of them: the only days AIReview gets a dated copy.
+CALLS = {"DevCallTopic": 1, "DevCallEU": 2}
+FOLLOWUP_PAGE = "DevCallReviews/followups/devcall_pr_reviews.html"
+
+
+def frozen(target, date):
+    """A page later generations no longer carry (scalability step 11): one
+    followup run's page, a dated page or landing from before date (the
+    generation's run date, ISO), or an AIReview copy dated off a call day."""
+    import datetime
+    path = canonical(target)[5:].split("/", 1)[-1]
+    if re.fullmatch(r"DevCallReviews/followups/[^/]+/devcall_pr_reviews\.html", path):
+        return True
+    m = re.fullmatch(r"DevCallReviews/(\d{4})[-_](\d{2})[-_](\d{2})/(?:([^/]+)/)?devcall_pr_reviews\.html", path)
+    if not m:
+        return False
+    try:
+        day = datetime.date(int(m[1]), int(m[2]), int(m[3]))
+        if date and day < datetime.date.fromisoformat(date):
+            return True
+    except (TypeError, ValueError):
+        return False            # a date it cannot read stays as it was
+    return m[4] == "AIReview" and day.weekday() not in CALLS.values()
+
+
+def run_date(claim):
+    """The date of the run a claim was made in, if it records one."""
+    configuration = (claim.get("inputs") or {}).get("configuration") or {}
+    return configuration.get("date") if isinstance(configuration, dict) else None
 
 
 def delivery_id(pr, generation, kind, target):
@@ -382,14 +415,15 @@ class Store:
             raise ValueError("selected reconciliation coverage")
         return results
 
-    def inherited(self, pr, generation, intents):
+    def inherited(self, pr, generation, intents, date=None):
         """The earlier generations' page intents this one carries forward:
         retained destinations, unless an operator retired the page. Their
         dependencies are rewritten as the supervisor builds new ones: a wait
         on an older generation's projection of the same page becomes a wait
         on this generation's, and a wait that can never settle (an old
         observation never journalled) is dropped, or it would hold the
-        intent, and the comment behind it, generation after generation."""
+        intent, and the comment behind it, generation after generation.
+        Frozen pages are not carried."""
         seen = {(x["kind"], x["target"]) for x in intents}
         unreachable, carried = set(), []
         chain = list(self.chain(pr))
@@ -397,6 +431,8 @@ class Store:
             for intent in old["intents"]:
                 identity = intent["kind"], intent["target"]
                 if identity in seen or intent.get("retained") or intent["kind"] not in ("publish", "projection", "annotation"):
+                    continue
+                if frozen(intent["target"], date):
                     continue
                 if intent["target"] not in unreachable:
                     rows = read(self.root / "membership" / (digest(canonical(intent["target"])) + ".json"), {})
@@ -448,7 +484,8 @@ class Store:
         # Persist the complete transaction recipe before any bundle writes,
         # inherited intents included: recovery replays exactly this, never a
         # recomputation from state that may have moved since.
-        claim = dict(claim, prepared=list(intents) + self.inherited(pr, claim["generation"], intents))
+        claim = dict(claim, prepared=list(intents) + self.inherited(pr, claim["generation"], intents,
+                                                                    run_date(claim)))
         self.save_claim(lock, pr, claim)
         self.crash("prepared")
         return self._promote(lock, pr, claim, results)
@@ -460,13 +497,15 @@ class Store:
             return current
         intents = copy.deepcopy(claim["prepared"])
         # Retain mutable destinations even if an old fan-out never reached the
-        # index, except a page an operator retired as unreachable.
+        # index, except a page an operator retired as unreachable, or frozen.
         seen = {(x["kind"], x["target"]) for x in intents}
         unreachable = set()
         for old in self.chain(pr):
             for intent in old["intents"]:
                 identity = intent["kind"], intent["target"]
                 if identity in seen or intent.get("retained") or intent["kind"] not in ("publish", "projection", "annotation"):
+                    continue
+                if frozen(intent["target"], run_date(claim)):
                     continue
                 if intent["target"] not in unreachable:
                     rows = read(self.root / "membership" / (digest(canonical(intent["target"])) + ".json"), {})

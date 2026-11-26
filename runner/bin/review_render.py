@@ -502,10 +502,11 @@ class Renderer:
             )
         return body
 
-    def landing(self, date, pages, commit=True):
+    def landing(self, date, pages, commit=True, followup=None):
         """Caller owns the landing page region. Keep served old routes. With
         commit false the routes are left in self.pending for the caller to
-        save once the page is really published; a probe render saves nothing."""
+        save once the page is really published; a probe render saves nothing.
+        followup: the followup page's link, when it is up."""
         path = self.store.root / "landing" / (date + ".json")
         previous = read(path, {})
         if not isinstance(previous, dict):
@@ -534,6 +535,9 @@ class Renderer:
             + escape(label) + "</a></p>\n"
             for label, page in sorted(pages.items()) if label != top
         )
+        link = ('<p>Followups: <a href="' + escape(followup) + '">PRs being followed up</a></p>\n'
+                if followup else "")
+        nav += link
         if top and pages[top].get("target"):
             body = self.body(pages[top]["target"])
             head = body.index("</p>\n", body.index("<h1>")) + len("</p>\n")
@@ -552,6 +556,7 @@ class Renderer:
             )
             for label, page in sorted(pages.items()):
                 body += '<p><a href="' + escape(page["path"]) + '">' + escape(label) + "</a></p>\n"
+            body += link
             local = set()
         for a, target in sorted(routes.items()):
             if a in local:

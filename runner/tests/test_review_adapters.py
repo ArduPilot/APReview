@@ -217,7 +217,8 @@ class DiscoveryContract(unittest.TestCase):
         self.assertEqual(c["ci"]["state"], "none")
         self.assertIn("ArduPilot house rules do not apply", c["rules"])
         self.assertTrue(c["post"])
-        self.assertEqual(len(c["destinations"]), 2)
+        # a Monday: AIReview has its dated copy only on a call day
+        self.assertEqual(c["destinations"], ["page:review/DevCallReviews/AIReview/devcall_pr_reviews.html"])
         for key in (
             "previous_comment",
             "previous_section",
@@ -332,6 +333,96 @@ class DiscoveryContract(unittest.TestCase):
         # an unchanged PR costs its issue comments only, not reviews and
         # inline comments as well
         self.assertEqual([c.kwargs.get("kinds") for c in self.gh.thread.call_args_list], [("comment",)])
+
+    def test_aireview_has_a_dated_copy_only_on_a_call_day(self):
+        dated = lambda label, day: [t for t in Discovery(self.gh, dict(self.config, date=day), self.store)
+                                    .destination(label) if re.search(r"/\d{4}_\d\d_\d\d/", t)]
+        # Monday, Tuesday (DevCallTopic), Wednesday (DevCallEU), Thursday
+        self.assertEqual(dated("AIReview", "2026-09-28"), [])
+        self.assertEqual(dated("AIReview", "2026-09-29"),
+                         ["page:review/DevCallReviews/2026_09_29/AIReview/devcall_pr_reviews.html"])
+        self.assertEqual(dated("AIReview", "2026-09-30"),
+                         ["page:review/DevCallReviews/2026_09_30/AIReview/devcall_pr_reviews.html"])
+        self.assertEqual(dated("AIReview", "2026-10-01"), [])
+        # the call labels still go to their upcoming call, whatever the day
+        self.assertEqual(dated("DevCallEU", "2026-10-01"),
+                         ["page:review/DevCallReviews/2026_10_07/DevCallEU/devcall_pr_reviews.html"])
+        self.assertEqual(dated("DevCallTopic", "2026-09-29"),
+                         ["page:review/DevCallReviews/2026_09_29/DevCallTopic/devcall_pr_reviews.html"])
+
+    def test_every_followup_run_uses_one_stable_page(self):
+        page = "page:review/DevCallReviews/followups/devcall_pr_reviews.html"
+        told = lambda head: [dict(kind="comment", login="old-bot", id=1, at="1",
+                                  body="AI-generated\nReviewed head `" + head * 40 + "`.")]
+        self.gh.thread.return_value = told("a")
+        for stamp in ("2026-09-28_12-00", "2026-09-28_15-00"):
+            self.config["stamp"] = stamp
+            c = self.discover.candidate(PR, "followup")
+            self.assertEqual(c["destinations"], [page])
+            self.assertFalse(c["membership_removed"][page])
+        # nothing left to follow up: taken off it
+        self.gh.thread.return_value = []
+        c = self.discover.candidate(PR, "followup")
+        self.assertEqual(c["classification"], "DROPPED")
+        self.assertTrue(c["membership_removed"][page])
+
+    def test_a_pr_that_left_the_followup_window_is_unlisted(self):
+        page = "page:review/DevCallReviews/followups/devcall_pr_reviews.html"
+        listed, gone, removed = PR, "pr:owner/repo#2", "pr:owner/repo#3"
+        self.store.merge_membership(page, {listed: dict(ticket=1, removed=False),
+                                           gone: dict(ticket=1, removed=False),
+                                           removed: dict(ticket=1, removed=True)})
+        self.discover.swept = Mock(return_value={"owner/repo": {}})
+        self.discover.board_rows = Mock(return_value={listed: {}, gone: {}})
+        self.discover.manifests = Mock(return_value={})
+        self.gh.pages.side_effect = lambda endpoint, **kw: []
+        with patch.object(self.discover, "candidate",
+                          side_effect=lambda pr, *a: dict(pr=pr, created_at="2020", classification="REUSE",
+                                                          destinations=[page])), \
+                patch.object(self.store, "in_followup_window", side_effect=lambda pr, cutoff: pr == listed):
+            rows = self.discover.discover("followup")
+            self.assertEqual([r["pr"] for r in rows], [listed])
+            self.assertEqual(self.discover.unlisted["prs"], [gone])
+            self.assertEqual(self.discover.unlisted["page"], page)
+            # a failed commenter search may have missed one: none taken off
+            def failing(endpoint, **kw):
+                if endpoint.startswith("search/"):
+                    raise OSError("GitHub 502")
+                return []
+            self.gh.pages.side_effect = failing
+            self.discover.discover("followup")
+            self.assertEqual(self.discover.unlisted["prs"], [])
+            # nor when the sweep fell back to repos.json for want of .gitmodules
+            self.gh.pages.side_effect = lambda endpoint, **kw: []
+            self.discover.sweep_partial = True
+            self.discover.discover("followup")
+            self.assertEqual(self.discover.unlisted["prs"], [])
+            self.assertIsNone(self.discover.followup_started)       # and the window holds
+
+    def test_a_listed_pr_found_only_by_a_human_comment_is_unlisted(self):
+        page = "page:review/DevCallReviews/followups/devcall_pr_reviews.html"
+        self.store.merge_membership(page, {"pr:owner/repo#3": dict(ticket=1, removed=False)})
+        human = [dict(kind="comment", login="new-bot", id=1, at="1", body="looks good to me")]
+        self.assertEqual(self.off_page(self.found, human), [])
+        self.assertEqual(self.discover.unlisted["prs"], ["pr:owner/repo#3"])
+
+    def test_a_label_whose_page_would_be_the_followup_page_is_not_a_label(self):
+        self.gh.pages.side_effect = lambda endpoint, **kw: [dict(name="followups"), dict(name="followups/"),
+                                                            dict(name="followups/2026-11-01_10-00-00")]
+        self.gh.request.side_effect = lambda endpoint, **kw: {"login": endpoint.rsplit("/", 1)[1]}
+        self.assertEqual(self.discover.resolve("followups"), "@followups")
+        self.assertTrue(self.discover.resolve("followups/").startswith("@"))
+        # nor one that would write into a frozen per-run page
+        self.assertTrue(self.discover.resolve("followups/2026-11-01_10-00-00").startswith("@"))
+        # nor when configured: a followup row is not removed for want of it
+        self.config["labels"] = ["followups"]
+        self.assertEqual(self.discover.resolve("followups"), "@followups")
+        self.gh.request.side_effect = lambda endpoint, **kw: self.meta if "/pulls/" in endpoint else {"statuses": []}
+        self.gh.pages.side_effect = None
+        self.gh.thread.return_value = [dict(kind="comment", login="old-bot", id=1, at="1",
+                                            body="AI-generated\nReviewed head `" + "a" * 40 + "`.")]
+        c = self.discover.candidate(PR, "followup")
+        self.assertFalse(c["membership_removed"]["page:review/DevCallReviews/followups/devcall_pr_reviews.html"])
 
     def test_a_moved_followup_pr_reads_its_whole_thread(self):
         self.gh.thread.return_value = [dict(kind="comment", login="old-bot", id=1, at="1",
@@ -1220,6 +1311,26 @@ class LocalPublication(unittest.TestCase):
         # an endpoint with nothing to migrate is covered by the root marker
         atomic(self.store.root / "landing" / ".migrated", dict(at=1))
         self.publisher.render(self.landing("2026_10_04"))
+
+    def test_a_landing_page_links_the_followup_page_once_it_is_up(self):
+        self.migrate()
+        label = "page:test/DevCallReviews/2026_10_06/DevCallTopic/devcall_pr_reviews.html"
+        followup = "page:test/DevCallReviews/followups/devcall_pr_reviews.html"
+        link = 'href="../followups/devcall_pr_reviews.html"'
+        for target in (label, followup):
+            self.store.merge_membership(target, {PR: dict(ticket=1, removed=False, generation=1)})
+        with try_lock(self.store.locks, label):
+            self.publisher.deliver(dict(id="pub", pr=PR, generation="op", kind="publish",
+                                        target=label, gate="page"), time.monotonic() + 10)
+        self.assertNotIn(link, self.publisher.render(self.landing("2026_10_06")).decode())
+        with try_lock(self.store.locks, followup):
+            self.publisher.deliver(dict(id="fup", pr=PR, generation="op", kind="publish",
+                                        target=followup, gate="page"), time.monotonic() + 10)
+        body = self.publisher.render(self.landing("2026_10_06")).decode()
+        self.assertIn(link, body)
+        self.assertIn("DevCallTopic", body)
+        # and it is served there
+        self.assertTrue((self.served / "DevCallReviews" / "followups" / "devcall_pr_reviews.html").exists())
 
     def test_the_migration_backfills_a_date_known_only_by_receipts(self):
         # labels published before the index existed are known only by their
@@ -2254,6 +2365,161 @@ class PhaseController(unittest.TestCase):
             row = controller.store.merge_membership("page:stub/report.html", {}).get(PR, {})
             self.assertTrue(any(p["ticket"] == 99 and p["removed"] for p in patches)
                             or (row.get("ticket") == 99 and row.get("removed")))
+
+
+class StablePages(unittest.TestCase):
+    """One followup page, updated in place; older per-run pages frozen."""
+    PAGE = "page:review/DevCallReviews/followups/devcall_pr_reviews.html"
+    OLD = "page:review/DevCallReviews/followups/2026-11-01_10-00-00/devcall_pr_reviews.html"
+
+    def setUp(self):
+        self.root = workspace(self)
+        self.store = Store(self.root)
+        spec = importlib.util.spec_from_file_location("stable_supervisor", BIN / "review-supervisor.py")
+        self.sv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.sv)
+
+    def controller(self, n):
+        s = self.sv.Supervisor.__new__(self.sv.Supervisor)
+        s.store, s.run_id, s.owned = self.store, str(self.root / "runs" / str(n)), {}
+        s.config = {"stub": True, "mode": "followup", "phases": {}, "observation": n,
+                    "configuration": {"endpoints": {"review": {"publish": "A", "url": "http://a"}}}}
+        return s
+
+    def drain(self, s):
+        from review_store import StubAdapter
+        adapter = StubAdapter(self.store.root)
+        adapter.destination_of = lambda e: s.destination(e["target"])
+        self.store.drain(adapter)
+
+    def journals(self, target):
+        return sum(any(i["target"] == target for i in read(p)["intents"])
+                   for p in (self.store.root / "operations").glob("*.json"))
+
+    def followup_run(self, n):
+        """A followup run over one unchanged PR, through discovery."""
+        gh = Mock()
+        meta = dict(node_id="node-1", created_at="2020", title="T", user={"login": "a"}, draft=False,
+                    state="open", labels=[], head={"sha": "a" * 40},
+                    base={"sha": "b" * 40, "repo": {"full_name": "owner/repo"}})
+        gh.request.side_effect = lambda endpoint, **kw: meta if "/pulls/" in endpoint else {"statuses": []}
+        gh.pages.return_value = []
+        gh.thread.return_value = [dict(kind="comment", login="bot", id=1, at="1",
+                                       body="AI-generated\nReviewed head `" + "a" * 40 + "`.")]
+        config = dict(routing={"schema": 1, "repositories": [], "labels": [], "modes": ["all"]},
+                      comment_accounts=["bot"], date="2026-11-26", stamp="2026-11-26_%02d-00-00" % n,
+                      repos={"repos": [dict(repo="owner/repo", key="", house_rules="none",
+                                            post_comments=True, discovery="main")]})
+        discovery = Discovery(gh, config, self.store)
+        discovery.swept = Mock(return_value={"owner/repo": {}})
+        discovery.board_rows = Mock(return_value={PR: {}})
+        discovery.manifests = Mock(return_value={})
+        with patch.object(self.store, "in_followup_window", return_value=True):
+            [c] = discovery.discover("followup")
+        self.assertEqual(c["classification"], "REUSE")
+        # admitted as a run admits it: discovery, then reuse and its outcome
+        s = self.controller(n)
+        s.discovery, s.next_claim, s.backoff = discovery, {}, {}
+        s.config.update(candidates=[c], request="run-%d" % n)
+        s.states = {PR: {"review": "pending", "publish": {}, "comment": "owed", "board": "owed"}}
+        s.project(c, "discovery")
+        s.claim_candidate(c)
+        self.assertEqual(s.states[PR]["review"], "reused")
+        self.drain(s)
+        return s, discovery
+
+    def test_a_second_followup_over_unchanged_prs_journals_nothing_for_its_page(self):
+        accepted(self.store)            # reviewed by us, at the head our comment told
+        self.followup_run(1)
+        first = self.journals(self.PAGE)
+        self.assertGreater(first, 0)                        # new on the page
+        self.followup_run(2)
+        self.assertEqual(self.journals(self.PAGE), first)   # merged unchanged
+        self.assertFalse(self.store.merge_membership(self.PAGE, {})[PR]["removed"])
+
+    def test_a_pr_that_left_the_window_is_taken_off_the_page(self):
+        accepted(self.store)
+        self.followup_run(1)
+        first = self.journals(self.PAGE)
+        s = self.controller(2)
+        s.config["phases"]["initial"] = {"unlisted": dict(page=self.PAGE, ticket=2, prs=[PR])}
+        s.unlist("initial")
+        self.assertEqual(self.journals(self.PAGE), first + 1)
+        self.drain(s)
+        row = self.store.merge_membership(self.PAGE, {})[PR]
+        self.assertTrue(row["removed"])
+        self.assertIsNone(row["published"]["view"])
+        from review_render import Renderer
+        self.assertNotIn("owner/repo#1", Renderer(self.store).render(self.PAGE).decode().split("-->", 1)[1])
+        # recorded with its phase, from discovery, for a resumed run
+        s = self.controller(4)
+        s.directory, s.states = self.root / "runs" / "4", {}
+        s.directory.mkdir(parents=True)
+        s.discovery = Mock()
+        s.discovery.discover.side_effect = lambda mode: setattr(
+            s.discovery, "unlisted", dict(page=self.PAGE, ticket=4, prs=[PR])) or []
+        s.config["mode"] = "FollowUp"           # discovery normalises the spelling
+        s.discover_phase("initial")
+        self.assertEqual(read(s.directory / "run.json")["phases"]["initial"]["unlisted"]["prs"], [PR])
+        self.assertEqual(self.store.merge_membership(self.PAGE, {})[PR]["ticket"], 4)
+        # a later run asked again changes nothing
+        s = self.controller(3)
+        s.config["phases"]["initial"] = {"unlisted": dict(page=self.PAGE, ticket=3, prs=[PR])}
+        s.unlist("initial")
+        self.assertEqual(self.journals(self.PAGE), first + 1)
+
+    def test_a_pre_deploy_journal_for_a_per_run_page_still_drains(self):
+        # a run created before the change has the old page in its candidates
+        s = self.controller(1)
+        s._project(dict(candidate(pr=PR, mode="followup"), destinations=[self.OLD], observation=1), "discovery")
+        self.assertEqual(self.journals(self.OLD), 1)
+        self.drain(s)
+        self.assertEqual(list((self.store.root / "outbox").glob("*.json")), [])
+        self.assertFalse(self.store.merge_membership(self.OLD, {})[PR]["removed"])
+        from review_render import Renderer
+        self.assertIn("<title>ArduPilot followup PR reviews</title>", Renderer(self.store).render(self.OLD).decode())
+
+    def test_frozen_pages(self):
+        from review_store import frozen
+        page = "page:review/DevCallReviews/%s/devcall_pr_reviews.html"
+        today = "2026-11-26"            # a Thursday
+        for path, expected in (("followups/2026-11-01_10-00-00", True), ("followups", False),
+                               ("AIReview", False), ("DevCallEU", False),
+                               ("2026_11_26/AIReview", True), ("2026_11_25/AIReview", True),
+                               ("2026_12_01/AIReview", False), ("2026_12_02/DevCallEU", False),
+                               ("2026_11_25/DevCallEU", True), ("2026_11_25", True), ("2026_11_26", False),
+                               ("2026-11-24/DevCallTopic", True)):
+            self.assertEqual(frozen(page % path, today), expected, path)
+        # with no run date only the date-free rules apply
+        self.assertFalse(frozen(page % "2026_11_25/DevCallEU", None))
+        self.assertTrue(frozen(page % "2026_11_26/AIReview", None))
+        self.assertFalse(frozen("page:review/PRReviews/owner/repo/1/index.html", today))
+
+    def test_a_new_generation_carries_no_frozen_page(self):
+        from review_fixtures import complete_claim
+        page = "page:review/DevCallReviews/%s/devcall_pr_reviews.html"
+        live = [page % p for p in ("followups", "AIReview", "2026_12_01/DevCallTopic")]
+        dead = [self.OLD, page % "2026_11_25/AIReview", page % "2026_11_26/AIReview",
+                page % "2026_11_25/DevCallEU", page % "2026_11_25"]
+        def accept(intents, date):
+            inputs = candidate(pr=PR, manifest_key="1", title="T", author="a", post=True,
+                               configuration={"date": date})
+            with try_lock(self.store.locks, PR) as lock:
+                claim = complete_claim(self.store, lock, inputs=inputs)
+                retained = "page:review/PRReviews/owner/repo/1/%d.html" % claim["generation"]
+                comment = dict(kind="comment", target=PR,
+                               dependencies=[delivery_id(PR, claim["generation"], "publish", retained)])
+                self.store.accept(lock, PR, claim, [dict(kind="publish", target=retained, retained=True),
+                                                    comment, *intents])
+            return self.store.bundle(PR)
+        accept([dict(kind="publish", target=t) for t in live + dead], "2026-11-24")
+        bundle = accept([], "2026-11-26")
+        carried = {i["target"] for i in bundle["intents"] if i["kind"] == "publish" and not i.get("retained")}
+        self.assertEqual(carried, set(live))
+        # the new comment waits on no frozen page
+        [comment] = [i for i in bundle["intents"] if i["kind"] == "comment"]
+        dead_ids = {delivery_id(PR, bundle["generation"], "publish", t) for t in dead}
+        self.assertFalse(dead_ids & set(comment["dependencies"]))
 
 
 class GitHubHttp(unittest.TestCase):

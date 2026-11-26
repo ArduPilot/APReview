@@ -22,7 +22,7 @@ from urllib.error import HTTPError
 from html import unescape
 
 import review_metrics
-from review_store import atomic, read as read_json
+from review_store import CALLS, FOLLOWUP_PAGE, atomic, digest, read as read_json
 
 LABELS = ("DevCallTopic", "DevCallEU", "AIReview")
 
@@ -125,6 +125,7 @@ class Discovery:
             # run; a network blip here used to end the whole run.
             print("discovery: submodule sweep failed, using repos.json only: %s" % str(error)[:200],
                   file=sys.stderr)
+            self.sweep_partial = True       # nothing is taken off the followup page
             return {k: r for k, r in self.repos.items() if r.get("discovery") in ("main", "explicit")}
         for repo in repos.submodules(base64.b64decode(response["content"]).decode(), cfg):
             self.repos.setdefault(
@@ -313,15 +314,31 @@ class Discovery:
             or datetime.now(ZoneInfo("Australia/Canberra")).date().isoformat()
         ).date()
         call = today
-        if label in ("DevCallTopic", "DevCallEU"):
-            weekday = 1 if label == "DevCallTopic" else 2
-            call += timedelta(days=(weekday - today.weekday()) % 7)
+        if label in CALLS:
+            call += timedelta(days=(CALLS[label] - today.weekday()) % 7)
+        elif label == "AIReview" and today.weekday() not in CALLS.values():
+            # no call of its own: a dated copy only on a call day
+            return [f"page:{endpoint}/DevCallReviews/{label}/devcall_pr_reviews.html"]
         return [
             f"page:{endpoint}/DevCallReviews/{label}/devcall_pr_reviews.html",
             # the dated archive keeps the command's DevCallReviews/2026_09_30 name:
             # it is the link handed out for a call and quoted in old comments
             f"page:{endpoint}/DevCallReviews/{call:%Y_%m_%d}/{label}/devcall_pr_reviews.html",
         ]
+
+    def followup_page(self):
+        """The one followup page, updated in place."""
+        return "page:%s/%s" % (self.config.get("endpoint", "review"), FOLLOWUP_PAGE)
+
+    def shares_followup(self, label):
+        """Whether a label's page would be the followup page, or a page
+        under another label's (a followup run's, say)."""
+        if "/" in label:
+            return True
+        try:
+            return canonical(self.destination(label)[0]) == canonical(self.followup_page())
+        except ValueError:
+            return True             # no usable page either way
 
     def board_rows(self):
         project = self.config.get("project_id")
@@ -407,13 +424,15 @@ class Discovery:
             return repo + "#" + number
         if value.startswith("@"):
             return "@" + self.gh.request("users/" + quote(value[1:], safe=""))["login"]
-        known = [*LABELS, *self.config.get("labels", [])]
+        # a label whose page would be the followup page is not one
+        known = [label for label in (*LABELS, *self.config.get("labels", [])) if not self.shares_followup(label)]
         label = next((label for label in known if label.lower() == value.lower()), None)
         if label:
             return label
         main = next(r["repo"] for r in self.repos.values() if r.get("discovery") == "main")
         labels = self.gh.pages(f"repos/{main}/labels")
-        label = next((r["name"] for r in labels if r["name"].lower() == value.lower()), None)
+        label = next((r["name"] for r in labels
+                      if r["name"].lower() == value.lower() and not self.shares_followup(r["name"])), None)
         if label:
             self.config.setdefault("labels", []).append(label)
             return label
@@ -585,6 +604,18 @@ class Discovery:
             review_metrics.count("local", "followup outside window", n=len(keys) - len(recent))
             keys = recent
         routing = validate(self.config.get("routing", DEFAULT))
+        if mode == "followup":
+            # listed on the followup page but no longer in the window: the
+            # controller takes them off it; a failed search may have missed one
+            page = self.followup_page()
+            self.unlisted = dict(page=page, ticket=ticket, prs=[])
+            if (self.store and not missed and not getattr(self, "sweep_partial", False)
+                    and owner(routing, mode) == "new"):
+                rows = read_json(self.store.root / "membership" / (digest(canonical(page)) + ".json"), {})
+                self.unlisted["prs"] = sorted(
+                    pr for pr, row in rows.items()
+                    if isinstance(row, dict) and not row.get("removed") and pr not in keys
+                    and owner(routing, mode, pr[3:].split("#")[0]) == "new")
         wanted = []
         for pr in sorted(keys):
             repository = pr[3:].split("#")[0]
@@ -615,6 +646,14 @@ class Discovery:
                 checked = dict(zip(wanted, pool.map(marked, wanted)))
             review_metrics.count("local", "followup off-page", n=sum(checked[pr] for pr in orphans if pr in checked))
             wanted = [pr for pr in wanted if checked[pr]]
+            if mode == "followup" and self.store and not getattr(self, "sweep_partial", False):
+                # found only by a comment of ours that is not a review
+                rows = read_json(self.store.root / "membership" / (digest(canonical(self.unlisted["page"]))
+                                                                  + ".json"), {})
+                self.unlisted["prs"] = sorted(set(self.unlisted["prs"]) | {
+                    pr for pr, ok in checked.items()
+                    if not ok and pr not in missed and isinstance(rows.get(pr), dict)
+                    and not rows[pr].get("removed")})
 
         def one(pr):
             # one PR GitHub will not describe costs that PR this run, not
@@ -642,10 +681,11 @@ class Discovery:
             # the controller records coverage once these candidates are
             # durable in its run; recording it here could lose a review to a
             # crash before then
-            if missed:
+            if missed or getattr(self, "sweep_partial", False):
                 # an orphan has no row to hold it in the window: the search
                 # finds it again only while coverage stays put
-                print("discovery: followup coverage held, %d off-page reads failed" % len(missed),
+                print("discovery: followup coverage held, %d off-page reads failed%s" % (
+                    len(missed), ", submodule sweep failed" if getattr(self, "sweep_partial", False) else ""),
                       file=sys.stderr)
                 review_metrics.count("local", "followup coverage held")
                 self.followup_started = None
@@ -656,8 +696,10 @@ class Discovery:
             else:
                 self.followup_started = started
         if mode == "followup" and not any(c["classification"] == "REVIEW" for c in out):
+            # nothing reviewed: only the followup page, kept to the window
+            page = self.followup_page()
             for c in out:
-                c["destinations"] = []
+                c["destinations"] = [page] if page in c.get("destinations", []) else []
         return sorted(out, key=lambda c: (c["created_at"], c["pr"]))
 
     def candidate(self, pr, mode, manifests=None):
@@ -748,9 +790,7 @@ class Discovery:
             prefix = self.config.get("retained_prefix", "PRReviews")
             destinations += [f"page:{endpoint}/{prefix}/{repo}/{number}/index.html"]
         elif mode == "followup":
-            destinations += [
-                f"page:{endpoint}/DevCallReviews/followups/{self.config['stamp']}/devcall_pr_reviews.html"
-            ]
+            destinations += [self.followup_page()]
         else:
             destinations += [f"page:{endpoint}/UserReviews/{quote(mode.lstrip('@'), safe='')}.html"]
         candidate = dict(
@@ -795,7 +835,7 @@ class Discovery:
                 (
                     label
                     for label in (*LABELS, *self.config.get("labels", []))
-                    if "/" + label + "/" in target
+                    if "/" + label + "/" in target and not self.shares_followup(label)
                 ),
                 None,
             )
@@ -807,6 +847,9 @@ class Discovery:
 
         def classify(value, reason):
             candidate.update(classification=value, reason=reason)
+            if mode == "followup" and value == "DROPPED":
+                # nothing to follow up: off the followup page
+                candidate["membership_removed"][self.followup_page()] = True
             return candidate
 
         if not candidate["open"]:

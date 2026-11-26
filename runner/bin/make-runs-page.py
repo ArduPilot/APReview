@@ -622,7 +622,8 @@ def fmt_tok(n):
 # what the next run reads to decide what to skip.
 import urllib.request
 labels = []
-for lab in ('DevCallTopic', 'DevCallEU', 'AIReview'):
+# followups: the one followup page, updated in place by every followup sweep
+for lab in ('DevCallTopic', 'DevCallEU', 'AIReview', 'followups'):
     url = PUBLIC_URL + '/DevCallReviews/%s/devcall_pr_reviews.html' % lab
     body = None
     try:
@@ -913,8 +914,9 @@ for lab, gen, fup, npr, a, c, rc in labels:
                  '<td>%s</td><td>%s</td><td>%s</td>'
                  '<td>%d / %d / %d</td></tr>' % (
                      html.escape(link, quote=True), lab, stamp, npr if npr is not None else '?',
-                     'sub-run of <code>all</code>' if lab != 'DevCallTopic' else
-                     'sub-run of <code>all</code> + manual',
+                     'sub-run of <code>all</code>' if lab not in ('DevCallTopic', 'followups') else
+                     'sub-run of <code>all</code> + manual' if lab == 'DevCallTopic' else
+                     '<code>followup</code> + sub-run of <code>all</code>',
                      a, c, rc))
 
 BADGE = {'ok': 'b-ok', 'skipped': 'b-skip', 'running': 'b-run', 'quota': 'b-quota',

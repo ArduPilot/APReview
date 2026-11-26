@@ -15,7 +15,7 @@ from review_discovery import LABELS, POST, module
 import review_metrics
 from review_lock import acquire, canonical, region
 from review_render import Renderer, anchor, bundle_at, sha, verify
-from review_store import Store, atomic, digest, mkdir, read
+from review_store import FOLLOWUP_PAGE, Store, atomic, digest, mkdir, read
 
 # Line 1 of every comment, verbatim what the command writes today: the tools
 # match "AI-generated" and readers know the sentence.
@@ -139,8 +139,14 @@ class Publication:
                 if page.get("state") in ("published", "superseded"):
                     pages[record.stem] = dict(path=record.stem + "/devcall_pr_reviews.html",
                                               anchors=page.get("anchors", []), target=page["target"])
+            # the followup page, linked once it has been uploaded here
+            followup = canonical("page:%s/%s" % (endpoint_name, FOLLOWUP_PAGE))
+            confirmed = read(self.store.root / "pages" / digest(followup) / "confirmed.json", {})
+            link = ("../" + FOLLOWUP_PAGE.split("/", 1)[1]
+                    if isinstance(confirmed, dict) and confirmed.get("destination") == self.destination(followup)
+                    else None)
             with review_metrics.timed("local", "render landing"):
-                return self.renderer.landing(date, pages, commit=commit)
+                return self.renderer.landing(date, pages, commit=commit, followup=link)
         with review_metrics.timed("local", "render page"):
             return self.renderer.render(target, retained)
 

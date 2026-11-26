@@ -94,7 +94,8 @@ def phase_record(phases):
     summaries, without the snapshots and outcomes those are made from."""
     record = {}
     for name, phase in phases.items():
-        record[name] = {k: v for k, v in phase.items() if k not in ("snapshots", "outcomes", "summaries")}
+        record[name] = {k: v for k, v in phase.items()
+                        if k not in ("snapshots", "outcomes", "summaries", "unlisted")}
         if "summaries" in phase:
             record[name]["summaries"] = {
                 mode: dict(summary, outcomes=summary_states(summary.get("outcomes", {})))
@@ -1301,7 +1302,12 @@ class Supervisor:
             # for this run rather than ending it
             for attempt in range(3):
                 try:
-                    return self.discovery.discover(mode)
+                    self.discovery.unlisted = None      # set only by a followup discovery
+                    rows = self.discovery.discover(mode)
+                    unlisted = getattr(self.discovery, "unlisted", None)
+                    if isinstance(unlisted, dict):
+                        removals.append(unlisted)
+                    return rows
                 except (OSError, TimeoutError) as error:
                     print("discovery of %s failed (%s): %s" % (mode, attempt + 1, str(error)[:200]),
                           file=sys.stderr, flush=True)
@@ -1309,7 +1315,7 @@ class Supervisor:
                         time.sleep(DISCOVERY_RETRY)
             return []
 
-        snapshots = {}
+        snapshots, removals = {}, []
         with ThreadPoolExecutor(max_workers=3) as pool:
             futures = {mode: pool.submit(discover, mode) for mode in modes}
             for mode, future in futures.items():
@@ -1345,6 +1351,8 @@ class Supervisor:
             "snapshots": {mode: snapshot(rows) for mode, rows in snapshots.items()},
             "state": "admitted",
         }
+        if removals:
+            self.config["phases"][phase]["unlisted"] = removals[-1]
         self.config["candidates"] = sorted(
             merged.values(), key=lambda row: (row["created_at"], row["pr"])
         )
@@ -1357,7 +1365,19 @@ class Supervisor:
             self.discovery.followup_started = None
         self.admit_snapshot()
 
+    def unlist(self, phase):
+        """Take the PRs a followup discovery found listed on the followup
+        page but out of its window off that page, as a label page drops a
+        PR whose label went."""
+        record = self.config["phases"].get(phase, {}).get("unlisted") or {}
+        for pr in record.get("prs", []):
+            self.project(dict(pr=pr, repository=pr[3:].split("#")[0], mode="followup",
+                              destinations=[record["page"]], classification="DROPPED",
+                              membership_removed={record["page"]: True},
+                              observation=record["ticket"]), "dropped")
+
     def admit_snapshot(self):
+        self.unlist(self.config.get("active_phase", "initial"))
         for candidate in self.config["candidates"]:
             self.project(candidate, "discovery")
             self.states[candidate["pr"]] = {
@@ -1485,6 +1505,8 @@ class Supervisor:
             self.setup_adapters()
             os.environ["REVIEW_GUARDIAN_PLAIN"] = "1" if self.config["plain_guardians"] else "0"
             atomic(self.directory / "startup-runs.json", self.startup_runs)
+            if self.config.get("active_phase"):
+                self.unlist(self.config["active_phase"])
             for candidate in self.config["candidates"]:
                 self.project(candidate, "discovery")
                 self.states.setdefault(

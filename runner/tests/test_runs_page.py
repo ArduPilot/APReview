@@ -200,6 +200,10 @@ class Dashboard(unittest.TestCase):
         with open(os.path.join(page, "devcall_pr_reviews.html"), "w") as f:
             f.write('<!-- reviewprs-manifest v1 label="DevCallEU" generated="" heads="1:aaaaaaaaaa" -->'
                     '<p class="meta"><span>Verdict: <span class="v-comment">COMMENT</span></span></p>')
+        followups = os.path.join(root, "Tools/APReview/DevCallReviews/followups")
+        os.makedirs(followups)
+        with open(os.path.join(followups, "devcall_pr_reviews.html"), "w") as f:
+            f.write('<!-- reviewprs-manifest v1 label="followups" generated="2026-11-26" heads="" -->')
         handler = lambda *a, **k: http.server.SimpleHTTPRequestHandler(*a, directory=root, **k)
         server = socketserver.TCPServer(("127.0.0.1", 0), handler)
         self.addCleanup(server.server_close)
@@ -209,6 +213,8 @@ class Dashboard(unittest.TestCase):
         page_html = self.build(REVIEW_PUBLIC_URL=base)
         self.assertIn('<a href="%s/DevCallReviews/DevCallEU/devcall_pr_reviews.html">DevCallEU</a>' % base, page_html)
         self.assertNotIn('href="/DevCallReviews/', page_html)
+        # the one followup page, beside the labels
+        self.assertIn('<a href="%s/DevCallReviews/followups/devcall_pr_reviews.html">followups</a>' % base, page_html)
         # a page of carried-over reviews has no review date; say so
         self.assertIn("<td>&mdash;</td><td>1</td>", page_html)
 
