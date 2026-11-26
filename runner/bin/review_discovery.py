@@ -862,7 +862,8 @@ class Discovery:
             return classify("DROPPED", "label removed")
         current = self.store.bundle(pr) if self.store else None
         if current and current["inputs"]["head"] == head:
-            candidate["merge_base"] = current["inputs"]["merge_base"]
+            # an imported review records none
+            candidate["merge_base"] = current["inputs"].get("merge_base", candidate["merge_base"])
         if mode == "followup":
             if not previous or not previous["told_head"]:
                 return classify("DROPPED", "no AI comment with told-head")

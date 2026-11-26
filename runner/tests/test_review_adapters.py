@@ -424,6 +424,10 @@ class DiscoveryContract(unittest.TestCase):
         c = self.discover.candidate(PR, "followup")
         self.assertFalse(c["membership_removed"]["page:review/DevCallReviews/followups/devcall_pr_reviews.html"])
 
+    def test_an_imported_review_without_a_merge_base_is_still_a_candidate(self):
+        self.store.bundle = Mock(return_value={"inputs": {"head": "a" * 40}})
+        self.assertEqual(self.discover.candidate(PR, "AIReview")["merge_base"], "b" * 40)
+
     def test_a_moved_followup_pr_reads_its_whole_thread(self):
         self.gh.thread.return_value = [dict(kind="comment", login="old-bot", id=1, at="1",
                                             body="AI-generated\nReviewed head `" + "b" * 40 + "`.")]
