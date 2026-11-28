@@ -911,6 +911,117 @@ class PatchHistory(unittest.TestCase):
         init_submodules(worktree, self.root, [str(inner), str(outer), str(self.root)])
         self.assertTrue((worktree / "modules/outer/inner/f").exists())
 
+    def git_env(self):
+        import subprocess
+        from unittest.mock import patch
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_ALLOW_PROTOCOL="file",
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        restore = patch.dict(os.environ, GIT_ALLOW_PROTOCOL="file")
+        restore.start()
+        self.addCleanup(restore.stop)
+        return lambda *a, cwd=self.root: subprocess.run(a, cwd=cwd, check=True, capture_output=True, env=env)
+
+    def scratch(self, name):
+        import shutil
+        path = self.root.parent / (self.root.name + "-" + name)
+        self.addCleanup(shutil.rmtree, path, True)
+        path.mkdir()
+        return path
+
+    def test_a_dedicated_reference_clone_wins_over_a_stale_checkout(self):
+        from review_inference import init_submodules
+        run = self.git_env()
+        url = "https://github.com/O/sub.git"
+        sub, host = self.scratch("dsub"), self.scratch("host")
+        for path in (sub, host):
+            run("git", "init", "-q", cwd=path)
+        run("git", "remote", "add", "origin", url, cwd=sub)
+        (sub / "f").write_text("1")
+        run("git", "add", ".", cwd=sub)
+        run("git", "commit", "-qm", "1", cwd=sub)
+        rewrite = ("-c", "url.%s.insteadOf=%s" % (sub, url), "-c", "protocol.file.allow=always")
+        # another reference clone whose checkout of sub has only commit 1
+        run("git", *rewrite, "submodule", "add", "-q", url, "sub", cwd=host)
+        run("git", "commit", "-qm", "h", cwd=host)
+        (sub / "f").write_text("2")
+        run("git", "commit", "-qam", "2", cwd=sub)
+        run("git", *rewrite, "submodule", "add", "-q", url, "modules/sub")
+        run("git", "commit", "-qm", "with sub at 2")
+        run("git", "submodule", "deinit", "-q", "--all")
+        for name, others in (("hs", [str(host), str(sub)]), ("sh", [str(sub), str(host)])):
+            with self.subTest(others=others):
+                worktree = self.scratch("dwt-" + name)
+                worktree.rmdir()
+                run("git", "worktree", "add", "-q", "--detach", str(worktree))
+                init_submodules(worktree, self.root, others)
+                self.assertEqual((worktree / "modules/sub/f").read_text(), "2")
+
+    def missing_commit(self, nested):
+        """sub, named by its git:// URL, is pinned at a commit only upstream
+        has; its child exists only locally, so it must not come from upstream.
+        nested puts sub inside another submodule, outer."""
+        import contextlib
+        import io
+        from unittest.mock import patch
+        from review_inference import init_submodules
+        run = self.git_env()
+        net = self.scratch("net-%s" % nested)
+        child, sub, outer = self.scratch("child-%s" % nested), self.scratch("sub-%s" % nested), self.scratch("outer-%s" % nested)
+        for path, url in ((child, "https://github.com/O/child.git"), (sub, "https://github.com/O/sub.git"),
+                          (outer, "https://github.com/O/outer.git")):
+            run("git", "init", "-q", cwd=path)
+            run("git", "remote", "add", "origin", url, cwd=path)
+        rewrites = ["-c", "protocol.file.allow=always"]
+        for path, name in ((child, "child"), (outer, "outer")):
+            rewrites += ["-c", "url.%s.insteadOf=https://github.com/O/%s.git" % (path, name)]
+        rewrites += ["-c", "url.%s.insteadOf=git://github.com/O/sub.git" % sub]
+        (child / "f").write_text("c")
+        run("git", "add", ".", cwd=child)
+        run("git", "commit", "-qm", "c", cwd=child)
+        (sub / "f").write_text("1")
+        run("git", "add", ".", cwd=sub)
+        run("git", "commit", "-qm", "1", cwd=sub)
+        run("git", *rewrites, "submodule", "add", "-q", "https://github.com/O/child.git", "child", cwd=sub)
+        (sub / "f").write_text("2")
+        run("git", "add", ".", cwd=sub)
+        run("git", "commit", "-qm", "2", cwd=sub)
+        top = outer if nested else self.root
+        run("git", *rewrites, "submodule", "add", "-q", "git://github.com/O/sub.git", "modules/sub", cwd=top)
+        # a sibling cloned in parallel and checked out after sub
+        run("git", *rewrites, "submodule", "add", "-q", "https://github.com/O/child.git", "modules/zsib", cwd=top)
+        run("git", "commit", "-qm", "with sub", cwd=top)
+        if nested:
+            run("git", *rewrites, "submodule", "add", "-q", "https://github.com/O/outer.git", "modules/outer")
+            run("git", "commit", "-qm", "with outer")
+        run("git", "submodule", "deinit", "-q", "--all", "-f", cwd=top)
+        if nested:
+            run("git", "submodule", "deinit", "-q", "--all", "-f")
+        # only upstream keeps commit 2 of sub; it has no child at all
+        run("git", "clone", "-q", "--bare", str(sub), str(net / "sub.git"), cwd=net)
+        run("git", "reset", "-q", "--hard", "HEAD~1", cwd=sub)
+        run("git", "reflog", "expire", "--expire=now", "--all", cwd=sub)
+        run("git", "gc", "-q", "--prune=now", cwd=sub)
+        worktree = self.scratch("mwt-%s" % nested)
+        worktree.rmdir()
+        run("git", "worktree", "add", "-q", "--detach", str(worktree))
+        config = net / "gitconfig"
+        config.write_text('[url "%s/"]\n\tinsteadOf = https://github.com/O/\n' % net)
+        log = io.StringIO()
+        # git's own output goes straight to the log; only ours is captured
+        with patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(config)), contextlib.redirect_stderr(log):
+            init_submodules(worktree, self.root, [str(child), str(sub), str(outer)])
+        where = worktree / ("modules/outer/modules/sub" if nested else "modules/sub")
+        self.assertEqual((where / "f").read_text(), "2")
+        self.assertEqual((where / "child/f").read_text(), "c")
+        self.assertEqual((where.parent / "zsib/f").read_text(), "c")
+        self.assertIn("submodules: fetching", log.getvalue())
+
+    def test_a_commit_no_local_copy_has_is_fetched_from_upstream(self):
+        self.missing_commit(nested=False)
+
+    def test_a_nested_commit_no_local_copy_has_is_fetched_from_upstream(self):
+        self.missing_commit(nested=True)
+
     def test_a_worktree_git_cannot_remove_in_time_is_deleted_and_pruned(self):
         import shutil
         import subprocess

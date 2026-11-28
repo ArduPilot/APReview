@@ -344,45 +344,84 @@ def url_forms(url):
             for scheme in ("https", "http", "git") for suffix in ("", ".git")]
 
 
-def local_submodules(reference, others=()):
-    """git -c url rewrites to local copies: every submodule the reference
-    clone has checked out, nested ones included, and every other reference
-    clone and its submodules, so nested submodules come from them too."""
-    pairs = []
-    for clone in (reference, *others):
-        if not clone or not Path(clone).is_dir():
-            continue
+def local_submodules(reference, others=(), deadline=None):
+    """git -c url rewrites to local copies, one per URL: another reference
+    clone of that repository first (it has every branch), else a submodule
+    checkout in the reference clone, else one in another reference clone."""
+    limit = lambda t: t if deadline is None else min(t, remaining(deadline, ["git"]))
+    clones = [c for c in (reference, *others) if c and Path(c).is_dir()]
+    dedicated, checkouts = [], []
+    for clone in clones:
         if clone != reference:
             origin = subprocess.run(["git", "config", "--get", "remote.origin.url"],
-                                    cwd=clone, capture_output=True, text=True, timeout=20)
-            pairs.append((str(clone), origin.stdout.strip()))
+                                    cwd=clone, capture_output=True, text=True, timeout=limit(20))
+            dedicated.append((str(clone), origin.stdout.strip()))
         out = subprocess.run(
             ["git", "submodule", "foreach", "--quiet", "--recursive",
              'echo "$toplevel/$sm_path $(git config --get remote.origin.url)"'],
-            cwd=clone, capture_output=True, text=True, timeout=60)
+            cwd=clone, capture_output=True, text=True, timeout=limit(60))
         for line in out.stdout.splitlines():
             local, _, url = line.rpartition(" ")
             if url and local and Path(local).is_dir():
-                pairs.append((local, url))
-    rewrites = []
+                checkouts.append((clone != reference, local, url))
+    # stable sort: the reference clone's own checkouts before other clones'
+    pairs = dedicated + [(local, url) for _, local, url in sorted(checkouts, key=lambda c: c[0])]
+    rewrites, seen = [], set()
     for local, url in pairs:
         for form in url_forms(url) if url else ():
-            rewrites += ["-c", "url.%s.insteadOf=%s" % (local, form)]
+            if form not in seen:
+                seen.add(form)
+                rewrites += ["-c", "url.%s.insteadOf=%s" % (local, form)]
     return rewrites
+
+
+def remaining(deadline, command):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise subprocess.TimeoutExpired(command, 0)
+    return left
+
+
+def missing_commits(top, tree, deadline):
+    """(clone, commit) for each submodule already cloned under top, nested
+    ones included, that lacks the commit its parent pins, from git's trees."""
+    command = ["git", "ls-tree", "-r", "-z", tree]
+    listing = subprocess.run(command, cwd=top, check=True, capture_output=True,
+                             timeout=remaining(deadline, command)).stdout
+    missing = []
+    for entry in filter(None, listing.split(b"\0")):
+        meta, _, path = entry.partition(b"\t")
+        _, kind, commit = meta.decode().split()
+        if kind != "commit":
+            continue
+        module = Path(top) / os.fsdecode(path)
+        # not cloned yet (git -C would find the parent repository instead),
+        # or reached through a symlink
+        if not (module / ".git").exists() or module.resolve() != Path(top).resolve() / os.fsdecode(path):
+            continue
+        command = ["git", "cat-file", "-e", commit + "^{commit}"]
+        if subprocess.run(command, cwd=module, capture_output=True,
+                          timeout=remaining(deadline, command)).returncode:
+            missing.append((module, commit))
+        else:
+            missing += missing_commits(module, commit, deadline)
+    return missing
 
 
 def init_submodules(worktree, reference=None, others=()):
     if not (Path(worktree) / ".gitmodules").exists():
         return
+    deadline = time.monotonic() + 600
     # Worktrees share the reference clone's config. A reviewer once pointed
     # every submodule URL at its own worktree; when that worktree went, every
     # later attempt failed here. Put the URLs back from .gitmodules first.
-    subprocess.run(["git", "submodule", "sync", "--quiet"], cwd=worktree, check=True, timeout=60)
+    subprocess.run(["git", "submodule", "sync", "--quiet"], cwd=worktree, check=True,
+                   timeout=min(60, remaining(deadline, ["git"])))
     # Clone them from the local reference, not GitHub: eight passes cloning
     # ChibiOS from the network at once ran past the time limit.
     command = [
         "git",
-        *local_submodules(reference, others),
+        *local_submodules(reference, others, deadline),
         "-c",
         "protocol.file.allow=always",
         "-c",
@@ -396,7 +435,27 @@ def init_submodules(worktree, reference=None, others=()):
         "8",
         "--recursive",
     ]
-    subprocess.run(command, cwd=worktree, check=True, timeout=600)
+    fetched = set()
+    while subprocess.run(command, cwd=worktree, timeout=remaining(deadline, command)).returncode:
+        # A commit no local copy has yet (a branch pushed since the last
+        # fetch): fetch just that from upstream, then update locally again.
+        missing = [m for m in missing_commits(worktree, "HEAD", deadline) if m not in fetched]
+        if not missing:
+            raise subprocess.CalledProcessError(1, command)
+        for module, commit in missing:
+            lookup = ["git", "config", "--get", "remote.origin.url"]
+            url = subprocess.run(lookup, cwd=module, check=True, capture_output=True, text=True,
+                                 timeout=min(20, remaining(deadline, lookup))).stdout.strip()
+            # GitHub no longer serves git://
+            url = re.sub(r"^git://github\.com/", "https://github.com/", url)
+            print("submodules: fetching %s into %s from %s" % (commit[:10], module, url), file=sys.stderr, flush=True)
+            fetch = ["git", "fetch", "--no-tags", url, commit]
+            subprocess.run(fetch, cwd=module, check=True, timeout=remaining(deadline, fetch))
+            fetched.add((module, commit))
+        # a sibling cloned beside the failure may have HEAD at its commit
+        # but nothing checked out; this is a fresh worktree, so force it
+        if "--force" not in command:
+            command.append("--force")
 
 
 if __name__ == "__main__":
