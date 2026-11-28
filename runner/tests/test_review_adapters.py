@@ -956,10 +956,11 @@ class PatchHistory(unittest.TestCase):
                 init_submodules(worktree, self.root, others)
                 self.assertEqual((worktree / "modules/sub/f").read_text(), "2")
 
-    def missing_commit(self, nested):
+    def missing_commit(self, nested, published=True):
         """sub, named by its git:// URL, is pinned at a commit only upstream
         has; its child exists only locally, so it must not come from upstream.
-        nested puts sub inside another submodule, outer."""
+        nested puts sub inside another submodule, outer. Unpublished (False),
+        not even upstream has it; unreachable (None), there is no upstream."""
         import contextlib
         import io
         from unittest.mock import patch
@@ -997,10 +998,14 @@ class PatchHistory(unittest.TestCase):
         if nested:
             run("git", "submodule", "deinit", "-q", "--all", "-f")
         # only upstream keeps commit 2 of sub; it has no child at all
-        run("git", "clone", "-q", "--bare", str(sub), str(net / "sub.git"), cwd=net)
+        pinned = run("git", "rev-parse", "HEAD", cwd=sub).stdout.decode().strip()
+        if published:
+            run("git", "clone", "-q", "--bare", str(sub), str(net / "sub.git"), cwd=net)
         run("git", "reset", "-q", "--hard", "HEAD~1", cwd=sub)
         run("git", "reflog", "expire", "--expire=now", "--all", cwd=sub)
         run("git", "gc", "-q", "--prune=now", cwd=sub)
+        if published is False:
+            run("git", "clone", "-q", "--bare", str(sub), str(net / "sub.git"), cwd=net)
         worktree = self.scratch("mwt-%s" % nested)
         worktree.rmdir()
         run("git", "worktree", "add", "-q", "--detach", str(worktree))
@@ -1009,6 +1014,17 @@ class PatchHistory(unittest.TestCase):
         log = io.StringIO()
         # git's own output goes straight to the log; only ours is captured
         with patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(config)), contextlib.redirect_stderr(log):
+            if published is None:
+                # a failure that is not upstream lacking the commit says nothing to the author
+                with self.assertRaises(subprocess.CalledProcessError):
+                    init_submodules(worktree, self.root, [str(child), str(sub), str(outer)])
+                return
+            if not published:
+                from review_inference import MissingSubmodules
+                with self.assertRaises(MissingSubmodules) as raised:
+                    init_submodules(worktree, self.root, [str(child), str(sub), str(outer)])
+                self.assertEqual(raised.exception.args[0], [("modules/sub", pinned, "https://github.com/O/sub.git")])
+                return
             init_submodules(worktree, self.root, [str(child), str(sub), str(outer)])
         where = worktree / ("modules/outer/modules/sub" if nested else "modules/sub")
         self.assertEqual((where / "f").read_text(), "2")
@@ -1021,6 +1037,48 @@ class PatchHistory(unittest.TestCase):
 
     def test_a_nested_commit_no_local_copy_has_is_fetched_from_upstream(self):
         self.missing_commit(nested=True)
+
+    def test_a_commit_upstream_lacks_is_named(self):
+        self.missing_commit(nested=False, published=False)
+
+    def test_an_unreachable_upstream_is_a_failure_not_a_missing_commit(self):
+        self.missing_commit(nested=False, published=None)
+
+    def test_missing_submodules_request_changes_in_every_pass(self):
+        from review_inference import missing_result
+        from review_schema import IDENTITY, validate
+        from review_store import atomic
+        missing = [("modules/sub", "a" * 40, "https://user:token@github.com/O/sub.git?x=1"),
+                   ("modules/b\udcff", "b" * 40, "/local/sub"), ("modules/c", "c" * 40, "file://localhost/c")]
+        job = {k: "x" for k in IDENTITY}
+        job.update(number=1, previous_ids=["previous:1:0"])
+        results = {}
+        for kind, extra in (("primary", {}), ("cold", {}), ("validation", {"primary_ids": ["primary:submodule"]}),
+                            ("reconciliation", {"finding_ids": ["primary:submodule", "cold:submodule", "previous:1:0"]})):
+            with self.subTest(kind=kind):
+                pass_job = dict(job, kind=kind, primary_result=results.get("primary"), results=dict(results), **extra)
+                result = results[kind] = validate(missing_result(pass_job, missing), pass_job)
+                atomic(self.root / "result.json", result)
+                if kind != "validation":
+                    self.assertEqual(result["verdict"], "REQUEST CHANGES")
+        self.assertIn("`modules/sub` is pinned at `%s`, which https://github.com/O/sub.git does not" % ("a" * 40),
+                      result["comment_md"])
+        self.assertIn("`modules/b\\xff` is pinned at `%s`, which its repository does not" % ("b" * 40),
+                      result["comment_md"])
+        self.assertIn("`modules/c` is pinned at `%s`, which its repository does not" % ("c" * 40),
+                      result["comment_md"])
+        self.assertIn("previous review's findings have not been re-checked", result["comment_md"])
+        # real findings beside ours are not ours to confirm or settle
+        model = dict(results["primary"], findings=[dict(results["primary"]["findings"][0], evidence=dict(
+            commands=[], artifacts=[], configuration="read the build rules"))])
+        for kind, extra in (("validation", {"primary_ids": ["primary:submodule", "primary:bug"]}),
+                            ("validation", {"primary_ids": []}),
+                            ("validation", {"primary_ids": ["primary:submodule"], "primary_result": model}),
+                            ("reconciliation", {"finding_ids": ["primary:submodule", "primary:bug"]}),
+                            ("reconciliation", {"finding_ids": ["primary:bug"]}),
+                            ("reconciliation", {"finding_ids": ["primary:submodule"], "results": {"primary": model}})):
+            pass_job = dict(job, kind=kind, primary_result=results["primary"], results=results)
+            self.assertIsNone(missing_result(dict(pass_job, **extra), missing))
 
     def test_a_worktree_git_cannot_remove_in_time_is_deleted_and_pruned(self):
         import shutil

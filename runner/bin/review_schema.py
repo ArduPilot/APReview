@@ -11,6 +11,9 @@ FILES = {"primary": "review.json", "cold": "cold.json", "validation": "validate.
          "reconciliation": "final.json"}
 MAX_BYTES = 4 * 1024 * 1024
 MAX_DEPTH, MAX_STRING, MAX_ITEMS = 20, 131072, 4096
+# the evidence of a result written in place of a review because upstream
+# lacks the PR's submodule commits
+SUBMODULES_MISSING = "Submodule commits missing upstream"
 
 
 def bounded(value, depth=0):
@@ -140,6 +143,12 @@ def validate(result, job):
         if not all(isinstance(result[k], str) and result[k] for k in ("section_md", "comment_md", "summary")):
             raise ValueError("missing prose")
     return result
+
+
+def submodules_missing(result):
+    """A result that stands in for a review, never one to carry."""
+    return any(item["evidence"]["configuration"] == SUBMODULES_MISSING
+               for item in result.get("findings", []) + result.get("outcomes", []))
 
 
 def read_result(path, job):

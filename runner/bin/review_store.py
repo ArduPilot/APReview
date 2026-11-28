@@ -15,7 +15,7 @@ import review_metrics
 import uuid
 
 from review_lock import acquire, canonical, region, try_lock
-from review_schema import FILES, IDENTITY, evidence_paths, read_result
+from review_schema import FILES, IDENTITY, evidence_paths, read_result, submodules_missing
 
 
 def encoded(value):
@@ -281,7 +281,8 @@ class Store:
                 any(status.get(k) != job.get(k) for k in IDENTITY) or review_key(job) != review_key(inputs):
             return False
         try:
-            return read_result(Path(path) / FILES[kind], job)["status"] in ALLOWED_RESULT[kind]
+            result = read_result(Path(path) / FILES[kind], job)
+            return result["status"] in ALLOWED_RESULT[kind] and not submodules_missing(result)
         except (ValueError, OSError, KeyError):
             return False
 

@@ -9,7 +9,7 @@ import sys
 import time
 
 from review_lock import acquire
-from review_store import mkdir
+from review_store import atomic, mkdir
 
 BIN = Path(__file__).resolve().parent
 COMMANDS = BIN.parents[1] / "commands"
@@ -331,7 +331,15 @@ def main():
     os.chdir(job["worktree"])
     # Prefetch dependencies before any test enters an isolated network namespace.
     others = (job.get("configuration") or {}).get("reference_clones", {}).values()
-    init_submodules(job["worktree"], job.get("reference_clone"), others)
+    try:
+        init_submodules(job["worktree"], job.get("reference_clone"), others)
+    except MissingSubmodules as error:
+        result = missing_result(job, error.args[0])
+        if result is None:
+            raise
+        import review_schema
+        atomic(directory / review_schema.FILES[job["kind"]], result)
+        sys.exit(0)
     os.execvpe(job["cli_command"][0], job["cli_command"], os.environ)
 
 
@@ -408,6 +416,67 @@ def missing_commits(top, tree, deadline):
     return missing
 
 
+class MissingSubmodules(Exception):
+    """(path, commit, url) of pinned submodule commits upstream does not have."""
+
+
+def missing_result(job, missing):
+    """A REQUEST CHANGES result, in place of a review, telling the author to
+    publish the submodule commits; None when this pass cannot say so."""
+    import review_schema
+    from urllib.parse import urlsplit
+    def shown(url):
+        # never publish credentials, a query or a local path
+        parts = urlsplit(url)
+        host = parts.netloc.rpartition("@")[2]
+        return parts.scheme + "://" + host + parts.path if parts.scheme in ("https", "http", "git", "ssh") and host \
+            else "its repository"
+    def printable(path):
+        return path.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+    text = ("This PR can't be reviewed: it pins submodule commits that aren't on the submodule's repository.\n\n"
+            + "".join("- `%s` is pinned at `%s`, which %s does not have.\n" % (printable(path), commit, shown(url))
+                      for path, commit, url in missing)
+            + "\nPlease push those commits, or point the submodules at published commits.")
+    evidence = dict(commands=[], artifacts=[], configuration=review_schema.SUBMODULES_MISSING)
+    result = {k: job[k] for k in review_schema.IDENTITY}
+    result.update(schema=1, status="complete", gaps=[], heavy=False)
+    kind = job["kind"]
+    if kind in ("primary", "cold"):
+        result.update(verdict="REQUEST CHANGES", clean=[], findings=[dict(
+            id=kind + ":submodule", kind="BUG", severity="blocking: the PR cannot be built", claim=text,
+            location={"non_line_specific": True}, status="VERIFIED", evidence=evidence)],
+            previous=[dict(id=i, disposition="STILL OPEN", rationale="not re-checked: submodule commits are missing")
+                      for i in job.get("previous_ids", [])])
+    elif kind == "validation":
+        # only a review that is all ours: real findings are not ours to confirm
+        if set(job.get("primary_ids", [])) != {"primary:submodule"} or \
+                not review_schema.submodules_missing(job.get("primary_result") or {}):
+            return None
+        result.update(new=[], outcomes=[dict(id=i, outcome="CONFIRM", evidence=evidence)
+                                        for i in job.get("primary_ids", [])])
+    else:
+        ids = job.get("finding_ids", [])
+        results = job.get("results") or {}
+        ours = [i for i in ("primary:submodule", "cold:submodule")
+                if i in ids and review_schema.submodules_missing(results.get(i.split(":")[0]) or {})]
+        previous = [i for i in ids if i.startswith("previous:")]
+        if not ours or set(ids) - set(ours) - set(previous):
+            return None
+        outcomes = [dict(id=ours[0], blocking=True, actionable=True, disposition="retained",
+                         rationale="", evidence=evidence)]
+        outcomes += [dict(id=i, blocking=True, actionable=True, disposition="merged", target=ours[0],
+                          rationale="the same missing commits", evidence=evidence) for i in ours[1:]]
+        # the last round's findings stay open, unchecked
+        outcomes += [dict(id=i, blocking=False, actionable=True, disposition="retained",
+                          rationale="not re-checked: submodule commits are missing", evidence=evidence)
+                     for i in previous]
+        if previous:
+            text += "\n\nThe previous review's findings have not been re-checked."
+        result.update(verdict="REQUEST CHANGES", outcomes=outcomes, section_md=text, comment_md=text,
+                      summary=review_schema.SUBMODULES_MISSING)
+    return result
+
+
 def init_submodules(worktree, reference=None, others=()):
     if not (Path(worktree) / ".gitmodules").exists():
         return
@@ -442,16 +511,34 @@ def init_submodules(worktree, reference=None, others=()):
         missing = [m for m in missing_commits(worktree, "HEAD", deadline) if m not in fetched]
         if not missing:
             raise subprocess.CalledProcessError(1, command)
+        unpublished, failure = [], None
         for module, commit in missing:
-            lookup = ["git", "config", "--get", "remote.origin.url"]
-            url = subprocess.run(lookup, cwd=module, check=True, capture_output=True, text=True,
-                                 timeout=min(20, remaining(deadline, lookup))).stdout.strip()
-            # GitHub no longer serves git://
-            url = re.sub(r"^git://github\.com/", "https://github.com/", url)
-            print("submodules: fetching %s into %s from %s" % (commit[:10], module, url), file=sys.stderr, flush=True)
-            fetch = ["git", "fetch", "--no-tags", url, commit]
-            subprocess.run(fetch, cwd=module, check=True, timeout=remaining(deadline, fetch))
-            fetched.add((module, commit))
+            try:
+                lookup = ["git", "config", "--get", "remote.origin.url"]
+                url = subprocess.run(lookup, cwd=module, check=True, capture_output=True, text=True,
+                                     timeout=min(20, remaining(deadline, lookup))).stdout.strip()
+                # GitHub no longer serves git://
+                url = re.sub(r"^git://github\.com/", "https://github.com/", url)
+                print("submodules: fetching %s into %s from %s" % (commit[:10], module, url), file=sys.stderr, flush=True)
+                fetch = ["git", "fetch", "--no-tags", url, commit]
+                done = subprocess.run(fetch, cwd=module, capture_output=True, text=True, errors="replace",
+                                      env=dict(os.environ, LC_ALL="C"), timeout=remaining(deadline, fetch))
+                sys.stderr.write(done.stdout + done.stderr)
+                if done.returncode:
+                    # only upstream refusing the commit (v2, else v0); anything else is a failure
+                    refused = r"^(fatal: remote error: upload-pack: not our ref|" \
+                              r"error: Server does not allow request for unadvertised object) %s$" % commit
+                    if not re.search(refused, done.stderr, re.M):
+                        raise subprocess.CalledProcessError(done.returncode, fetch)
+                    unpublished.append((os.path.relpath(module, worktree), commit, url))
+                fetched.add((module, commit))
+            except subprocess.SubprocessError as error:
+                failure = error
+        # what upstream refused is worth telling the author whatever else failed
+        if unpublished:
+            raise MissingSubmodules(unpublished)
+        if failure:
+            raise failure
         # a sibling cloned beside the failure may have HEAD at its commit
         # but nothing checked out; this is a fresh worktree, so force it
         if "--force" not in command:

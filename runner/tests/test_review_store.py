@@ -380,6 +380,21 @@ class ReviewStore(unittest.TestCase):
         second = self.finish_with_reconciliation(second)
         self.assertEqual(sorted(self.store.selected(PR, second)), ["cold", "primary", "reconciliation", "validation"])
 
+    def test_a_pass_written_for_missing_submodules_never_carries(self):
+        from review_fixtures import candidate
+        from review_inference import missing_result
+        from review_schema import FILES
+        first = complete_claim(self.store, self.lock, run="first")
+        primary = Path(first["selected"]["primary"])
+        job = read(primary / "job.json")
+        atomic(primary / FILES["primary"], missing_result(job, [("modules/sub", "a" * 40, "https://github.com/O/sub")]))
+        first["status"] = "deferred"
+        del first["selected"]["reconciliation"]
+        self.store.save_claim(self.lock, PR, first)
+        second = self.store.allocate(self.lock, PR, "second", "request", candidate())
+        # validation was made against that primary, so it goes too
+        self.assertEqual(sorted(second.get("carried", {})), ["cold"])
+
     def test_passes_carry_only_within_one_presentation(self):
         from review_fixtures import candidate
         files = {"inputs": "json", "prompts": "v2-schema", "renderer": 1}
