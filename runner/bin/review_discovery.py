@@ -840,7 +840,7 @@ class Discovery:
                 None,
             )
             candidate["membership_removed"][target] = (
-                not candidate["open"]
+                (not candidate["open"] and mode != "pr")
                 or skip_draft
                 or (label is not None and label not in labels)
             )
@@ -852,7 +852,8 @@ class Discovery:
                 candidate["membership_removed"][self.followup_page()] = True
             return candidate
 
-        if not candidate["open"]:
+        # a PR asked for by hand is reviewed even once merged
+        if not candidate["open"] and mode != "pr":
             return classify("DROPPED", "closed or merged")
         if skip_draft:
             return classify("DROPPED", "draft without AIReview")

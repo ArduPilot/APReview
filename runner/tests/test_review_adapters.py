@@ -297,7 +297,11 @@ class DiscoveryContract(unittest.TestCase):
         self.assertEqual(self.discover.candidate(PR, "AIReview", manifests)["classification"], "REUSE")
         self.meta["draft"] = False
         self.meta["state"] = "closed"
-        self.assertEqual(self.discover.candidate(PR, "pr")["classification"], "DROPPED")
+        self.assertEqual(self.discover.candidate(PR, "AIReview")["classification"], "DROPPED")
+        # a merged PR asked for by hand is reviewed, and stays on its page
+        c = self.discover.candidate(PR, "pr")
+        self.assertEqual(c["classification"], "REVIEW")
+        self.assertFalse(any(c["membership_removed"].values()))
 
     def test_followup_uses_newest_across_every_account(self):
         self.gh.thread.return_value = [

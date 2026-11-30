@@ -797,7 +797,7 @@ class Supervisor:
         fresh["post"] = fresh.get("post", False) or candidate.get("post", False)
         if (
             fresh.get("classification") == "DROPPED"
-            or fresh.get("open", True) is False
+            or (fresh.get("open", True) is False and fresh.get("mode") != "pr")
             or (fresh.get("draft", False) and "AIReview" not in fresh.get("labels", []))
         ):
             self.project(fresh, "refresh-" + str(fresh.get("observation", 0)))
