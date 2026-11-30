@@ -16,7 +16,9 @@
   "post_comments  false means review and report it, but hold the comment for a",
   "               human rather than posting to someone else's project.",
   "house_rules    ardupilot | fork | upstream | none - whose conventions a",
-  "               finding should be judged against."
+  "               finding should be judged against.",
+  "pin_check      the CI job whose log reports failed submodule pins; discovery",
+  "               reads it on a failed run and gives the pins in ci.pin_check."
  ],
  "submodule_sweep": {
   "source": "ardupilot/.gitmodules",
@@ -37,6 +39,7 @@
    "discovery": "main",
    "post_comments": true,
    "house_rules": "ardupilot",
+   "pin_check": "check-merge-commits",
    "notes": "The main repo. Its PRs are keyed by bare number."
   },
   {
