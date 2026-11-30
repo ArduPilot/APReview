@@ -201,6 +201,16 @@
    "notes": "The web configurator for AM32 ESCs: a Nuxt 3 / Vue 3 app in TypeScript, built with yarn, with a Prisma database and a server side that serves firmware releases, bootloaders and the EEPROM schema. Not an ArduPilot repo: judge it against TypeScript and Vue conventions, not ArduPilot house rules. Default branch is master. It talks to ESCs over serial (MSP passthrough and the AM32 bootloader protocol), and its one CI workflow, protocol-matrix.yml, runs that protocol stack against a Python bootloader emulator over transports, bootloader generations and flash sizes (ci/run_matrix.py) - a protocol change is where a wrong byte bricks a user's ESC, so check it against the AM32 firmware side. An EEPROM layout change on either side should agree with the schema in am32-firmware/AM32."
   },
   {
+   "repo": "am32-firmware/AM32-bootloader",
+   "key": "AM32-bootloader",
+   "discovery": "explicit",
+   "post_comments": true,
+   "house_rules": "none",
+   "ci": true,
+   "added": "2026-11-30",
+   "notes": "The AM32 ESC bootloader in C, for the same MCU families as am32-firmware/AM32 (STM32 F0/F4/G0/G4/L4, GD32, AT32, WCH V203), one makefile per family, plus bootloader updaters (bl_update) that carry a bootloader image and are flashed as an application. Not an ArduPilot repo: judge it against AM32's own conventions, not ArduPilot house rules. Default branch is master. A bootloader bug can brick an ESC with no way back short of SWD, so flash layout (linker scripts, EEPROM offset, application start address), the serial protocol and the deviceInfo layout identifiers matter most; they must agree with the AM32 firmware and am32-firmware/am32-configurator. Size is tight: the bootloader must fit its flash reservation. The makefile expects bundled toolchains under tools/; use the installed ones instead: make ARM_SDK_PREFIX=arm-none-eabi- RISCV_SDK_PREFIX=riscv-none-embed- <target> (make targets lists them, make updaters builds the updaters)."
+  },
+  {
    "repo": "ArduPilot/APWeb",
    "key": "APWeb",
    "discovery": "explicit",
