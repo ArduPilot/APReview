@@ -232,6 +232,15 @@
    "notes": "The ArduPilot DataFlash (.bin) log loader plugin for PlotJuggler, in C++ with Qt5 (DataLoadAPBin/). It parses FMT, FMTU, UNIT, MULT and MSG messages, so a parser change should be checked against the DataFlash format in ardupilot's libraries/AP_Logger. Judge it as ArduPilot C++, but the flight-code rules (AP_Param names, zeroed new) do not apply. Default branch main; GitHub Actions build.yml builds PlotJuggler 3.9.2 and the plugin on Ubuntu 22.04 and Windows with the ADD_UNITS and ADD_RCOU_FUNCTION_LABELS options on and off, then runs the headless smoke test. PlotJuggler 3.9.2 is installed at /opt/plotjuggler-3.9.2. Build: cmake -S . -B build -Dplotjuggler_DIR=/opt/plotjuggler-3.9.2/lib/cmake/plotjuggler -DCMAKE_BUILD_TYPE=Release, cmake --build build, cmake --install build --prefix plugin_install; then cmake -S tests -B tests/build -DPJ_INCLUDE_DIR=/opt/plotjuggler-3.9.2/include, cmake --build tests/build, and QT_QPA_PLATFORM=offscreen tests/test_plugin.sh plugin_install/bin/libDataAPBin.so --verify, adding --expect-units or --expect-rcou to match the options built. At main this builds and parses tests/logs/00000001.BIN."
   },
   {
+   "repo": "ArduPilot/DevTools",
+   "key": "DevTools",
+   "discovery": "explicit",
+   "post_comments": true,
+   "house_rules": "ardupilot",
+   "added": "2026-11-29",
+   "notes": "Development tools for ArduPilot developers. The repository was empty when added, so there is no established layout, language or CI yet: judge each PR on its own and read what is already on the default branch before calling something inconsistent."
+  },
+  {
    "repo": "RsyncProject/rsync",
    "key": "rsync",
    "discovery": "rsync-mode",
