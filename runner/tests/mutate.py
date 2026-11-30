@@ -901,6 +901,10 @@ M.extend([('ghwritegate', 'runner/bin/review_github.py', 'if not reading and not
   'runner/bin/review_render.py',
   'if any(item not in sections for item in expected):',
   'if False:'),
+ ('rendermerged',
+  'runner/bin/review_render.py',
+  'if x.get("disposition") not in ("refuted", "merged")]',
+  'if x.get("disposition") != "refuted"]'),
  ('publisheddigest',
   'runner/bin/review_delivery.py',
   'if served["page_digest"] != expected["page_digest"]:',
@@ -1005,6 +1009,7 @@ REGRESSION.update({'boardack': 'BoardContract.test_mismatched_readback_is_not_su
  'publisheddigest': 'LocalPublication.test_http_success_with_wrong_page_digest_is_not_publication',
  'publishretained': 'LocalPublication.test_comment_requires_retained_generation_page',
  'renderidentity': 'RenderContract.test_digest_and_section_identity_are_checked',
+ 'rendermerged': 'RenderContract.test_a_merged_finding_is_shown_once_on_its_survivor_with_ids',
  'renderpagedigest': 'RenderContract.test_digest_and_section_identity_are_checked',
  'rendersectiondigest': 'RenderContract.test_section_digest_is_checked_even_with_valid_page_digest',
  'saveratelimit': 'PhaseController.test_save_does_not_rewrite_unchanged_state_every_tick'})

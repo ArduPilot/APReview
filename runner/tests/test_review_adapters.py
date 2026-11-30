@@ -1162,6 +1162,37 @@ class RenderContract(unittest.TestCase):
         with self.assertRaises(OSError):
             verify(raw, [wrong])
 
+    def test_a_merged_finding_is_shown_once_on_its_survivor_with_ids(self):
+        # APReview#4 generation 1 listed the cold pass's copy of primary:F2 as a
+        # third ISSUE, and ardupilot#20834 showed its one pin blocker three times
+        def outcome(ident, disposition="retained", target=None, blocking=False):
+            x = dict(id=ident, blocking=blocking, actionable=True, disposition=disposition,
+                     rationale="rationale of " + ident, evidence={})
+            return dict(x, target=target) if target else x
+        bundle = copy.deepcopy(self.bundle)
+        bundle["results"]["reconciliation"]["outcomes"] = [
+            outcome("primary:F1", blocking=True),
+            outcome("primary:F2"),
+            outcome("cold:F1", "merged", "primary:F2"),
+            outcome("validation:N1", "merged", "cold:F1"),     # a chain ends at its survivor
+            outcome("previous:1", "merged", "primary:F1", blocking=True),
+            outcome("cold:F2", "refuted"),
+            outcome("cold:<b>", "adjusted"),
+        ]
+        raw = self.renderer.render("page:test/report.html", bundle)
+        verify(raw)
+        page = raw.decode()
+        items = re.findall(r'<li class="[^"]*">(.*?)</li>', page)
+        self.assertEqual(len(items), 3, items)
+        for gone in ("rationale of cold:F1", "rationale of validation:N1",
+                     "rationale of previous:1", "rationale of cold:F2"):
+            self.assertNotIn(gone, page)
+        self.assertIn('<span class="tag">BLOCKING</span> <span class="fid">primary:F1 (also previous:1)</span> '
+                      "rationale of primary:F1", items[0])
+        self.assertIn('<span class="fid">primary:F2 (also cold:F1, validation:N1)</span>', items[1])
+        self.assertEqual(page.count('<span class="tag">BLOCKING</span>'), 1)
+        self.assertIn('<span class="fid">cold:&lt;b&gt;</span>', items[2])
+
     def test_an_imported_legacy_section_with_nested_markup_verifies(self):
         # the command's sections nest divs, self-close tags and carry comments
         legacy = dict(pr="pr:owner/repo#7", generation=0, legacy=True,
