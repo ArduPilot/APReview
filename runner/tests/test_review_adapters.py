@@ -770,7 +770,9 @@ class DiscoveryContract(unittest.TestCase):
         for _ in range(5):
             discovery.manifests("followup")
         self.assertEqual(calls, ["followup"])
-        discovery._manifest_cache["followup"] = (0, {})   # long expired
+        # expired relative to now: monotonic time counts from boot, so a stamp
+        # of 0 is still fresh on a machine up for less than MANIFEST_AGE
+        discovery._manifest_cache["followup"] = (time.monotonic() - discovery.MANIFEST_AGE - 1, {})
         discovery.manifests("followup")
         self.assertEqual(calls, ["followup", "followup"])
 
