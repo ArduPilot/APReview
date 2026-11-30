@@ -1365,6 +1365,9 @@ def main():
     selected = [m for m in M if not only or m[0] in only]
     test_env = {"HOME": home, "PATH": "/usr/bin:/bin", "TMPDIR": work,
                 "PYTHONDONTWRITEBYTECODE": "1"}
+    # a machine without /data/review runs the tests under REVIEW_TEST_DIR
+    if os.environ.get("REVIEW_TEST_DIR"):
+        test_env["REVIEW_TEST_DIR"] = os.environ["REVIEW_TEST_DIR"]
     tests = sorted(t for t in os.listdir(os.path.join(SRC, "runner/tests"))
                    if t.startswith("test_") and t.endswith(".py"))
     try:
