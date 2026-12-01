@@ -59,6 +59,11 @@ REVIEW_PUBLIC_URL="https://reviews.example.org"
 # REVIEW_CODEX_MODEL and REVIEW_CODEX_EFFORT optionally override the first two.
 #REVIEW_CODEX_MODEL="<explicit installed model pin>"
 #REVIEW_CODEX_EFFORT="high"
+# A pass OpenAI's content filter refuses is retried once on this model and
+# effort, and on this Codex login when set (one with cyber access).
+#REVIEW_CODEX_FALLBACK_MODEL="gpt-5.6-sol"
+#REVIEW_CODEX_FALLBACK_EFFORT="medium"
+#REVIEW_CODEX_FALLBACK_HOME="$HOME/review.auth/codex-personal"
 # GitHub writes stay disabled in the new adapter unless explicitly enabled.
 #REVIEW_GITHUB_WRITES=1
 #REVIEW_PROJECT_ID="<ProjectV2 node id>"

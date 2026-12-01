@@ -2142,6 +2142,28 @@ class RealInference(unittest.TestCase):
                                 env=dict(os.environ, REVIEW_JOB_DIR=str(path)))
         self.assertEqual(result.returncode, 2, result.stderr)
 
+    def test_only_a_refused_codex_pass_moves_to_the_fallback_model_and_login(self):
+        self.config["providers"]["codex"].update(fallback_model="fallback-model", fallback_effort="medium",
+                                                 fallback_home=str(self.root / "personal"))
+        jobs = {}
+        for refused in (False, True):
+            path = self.root / ("refused" if refused else "first")
+            path.mkdir()
+            job = jobs[refused] = dict(candidate(), run="run", job="job", attempt=path.name, generation=1,
+                                       kind="cold", provider="codex", head=self.head, env={}, rules="",
+                                       **({"refused_before": True} if refused else {}))
+            prepare(self.store, path, job, self.config)
+            self.assertIn('approval_policy="never"', job["cli_command"])
+        first, retry = jobs[False], jobs[True]
+        self.assertIn("codex-test-model", first["cli_command"])
+        self.assertEqual(first["env"]["CODEX_HOME"], str(self.root / "codex"))
+        self.assertEqual(first["account"], "codex-account")
+        self.assertNotIn("fallback", first)
+        self.assertIn("fallback-model", retry["cli_command"])
+        self.assertIn('model_reasoning_effort="medium"', retry["cli_command"])
+        self.assertEqual(retry["env"]["CODEX_HOME"], str(self.root / "personal"))
+        self.assertEqual(retry["account"], str(self.root / "personal"))
+
     def test_a_legacy_run_writes_no_inputs(self):
         path = self.root / "legacy"
         path.mkdir()

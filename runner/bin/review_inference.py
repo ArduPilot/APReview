@@ -133,12 +133,15 @@ def _prepare(store, path, job, config):
         for directory in grants:
             command += ["--add-dir", directory]
     else:
-        model, effort = provider["model"], provider["effort"]
+        model, effort, home = provider["model"], provider["effort"], provider["home"]
         if job.get("refused_before"):
-            # the content filter declined this pass once; ask another model
+            # the content filter declined this pass once; ask another model,
+            # on another login when one is set
             model = provider.get("fallback_model") or model
             effort = provider.get("fallback_effort") or effort
-            job["fallback"] = dict(model=model, effort=effort)
+            home = provider.get("fallback_home") or home
+            job["fallback"] = dict(model=model, effort=effort, home=home)
+            job["env"]["CODEX_HOME"] = job["account"] = home
         command = [
             "codex",
             "exec",
@@ -148,6 +151,9 @@ def _prepare(store, path, job, config):
             model,
             "-c",
             'model_reasoning_effort="' + effort + '"',
+            # a login's own config may ask for approvals no one can give
+            "-c",
+            'approval_policy="never"',
             "--sandbox",
             provider["permission_mode"],
         ]

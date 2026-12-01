@@ -60,7 +60,9 @@ def freeze(args):
             account_slots=int(env.get("REVIEW_ACCOUNT_SLOTS", "8")),
             # a Codex pass the content filter declined is retried on these
             **(dict(fallback_model=env.get("REVIEW_CODEX_FALLBACK_MODEL", "gpt-5.6-sol"),
-                    fallback_effort=env.get("REVIEW_CODEX_FALLBACK_EFFORT", "medium"))
+                    fallback_effort=env.get("REVIEW_CODEX_FALLBACK_EFFORT", "medium"),
+                    **({"fallback_home": str(Path(env["REVIEW_CODEX_FALLBACK_HOME"]).resolve())}
+                       if env.get("REVIEW_CODEX_FALLBACK_HOME") else {}))
                if tool == "codex" else {}),
             model=args.model if tool == "claude" else codex_model,
             effort="high" if tool == "claude" else env.get("REVIEW_CODEX_EFFORT", codex.get("model_reasoning_effort", "high")),
