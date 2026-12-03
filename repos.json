@@ -251,6 +251,16 @@
    "notes": "Development tools for ArduPilot developers. The repository was empty when added, so there is no established layout, language or CI yet: judge each PR on its own and read what is already on the default branch before calling something inconsistent."
   },
   {
+   "repo": "dronecan/DSDL",
+   "key": "DSDL",
+   "discovery": "explicit",
+   "post_comments": true,
+   "house_rules": "none",
+   "ci": true,
+   "added": "2026-12-03",
+   "notes": "The DroneCAN DSDL message and service definitions (.uavcan files under uavcan/, dronecan/, ardupilot/, com/ and vendor namespaces), a submodule of ardupilot at modules/DroneCAN/DSDL but owned by the dronecan organisation, so the submodule sweep does not reach it. Not an ArduPilot repo: ArduPilot house rules (parameter names, zeroed new, per-subsystem commits) do not apply, though ArduPilot is its main consumer. Default branch master. A definition is effectively permanent once nodes ship with it: changing an existing type's fields, their order or bit lengths changes its data type signature and breaks every node built against the old one, so a change to a released type needs a new type or a compatible extension (new fields only at the end, with the old encoding still decoding). Check that a new type's ID sits in the right range and does not collide (README: broadcast messages [0, 20000) standard, [20000, 21000) vendor; services [0, 100) standard, [200, 256) vendor; list_ids.py lists them), that the message fits a sensible number of CAN frames, and that units and constants are documented in the definition. CI (test_regression.yml) runs tests/test_regression.sh, which generates C with DroneCAN/dronecan_dsdlc and runs its encode/decode regression test; the script pip-installs packages and clones dronecan_dsdlc and libcanard next to the checkout, so instead clone both into $REVIEW_SCRATCH and run python3 $REVIEW_SCRATCH/dronecan_dsdlc/dronecan_dsdlc.py --output $REVIEW_SCRATCH/dsdl_generated dronecan uavcan com ardupilot --run-test from the worktree (empy 3.3.4, pexpect and dronecan are installed). python3 test.py parses the namespaces with pydronecan."
+  },
+  {
    "repo": "RsyncProject/rsync",
    "key": "rsync",
    "discovery": "rsync-mode",
