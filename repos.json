@@ -255,10 +255,90 @@
    "key": "DSDL",
    "discovery": "explicit",
    "post_comments": true,
-   "house_rules": "none",
+   "house_rules": "ardupilot",
    "ci": true,
    "added": "2026-12-03",
-   "notes": "The DroneCAN DSDL message and service definitions (.uavcan files under uavcan/, dronecan/, ardupilot/, com/ and vendor namespaces), a submodule of ardupilot at modules/DroneCAN/DSDL but owned by the dronecan organisation, so the submodule sweep does not reach it. Not an ArduPilot repo: ArduPilot house rules (parameter names, zeroed new, per-subsystem commits) do not apply, though ArduPilot is its main consumer. Default branch master. A definition is effectively permanent once nodes ship with it: changing an existing type's fields, their order or bit lengths changes its data type signature and breaks every node built against the old one, so a change to a released type needs a new type or a compatible extension (new fields only at the end, with the old encoding still decoding). Check that a new type's ID sits in the right range and does not collide (README: broadcast messages [0, 20000) standard, [20000, 21000) vendor; services [0, 100) standard, [200, 256) vendor; list_ids.py lists them), that the message fits a sensible number of CAN frames, and that units and constants are documented in the definition. CI (test_regression.yml) runs tests/test_regression.sh, which generates C with DroneCAN/dronecan_dsdlc and runs its encode/decode regression test; the script pip-installs packages and clones dronecan_dsdlc and libcanard next to the checkout, so instead clone both into $REVIEW_SCRATCH and run python3 $REVIEW_SCRATCH/dronecan_dsdlc/dronecan_dsdlc.py --output $REVIEW_SCRATCH/dsdl_generated dronecan uavcan com ardupilot --run-test from the worktree (empy 3.3.4, pexpect and dronecan are installed). python3 test.py parses the namespaces with pydronecan."
+   "notes": "The DroneCAN DSDL message and service definitions (.uavcan files under uavcan/, dronecan/, ardupilot/, com/ and vendor namespaces), a submodule of ardupilot at modules/DroneCAN/DSDL but owned by the dronecan organisation, so the submodule sweep does not reach it. DroneCAN is maintained alongside ArduPilot and reviewed as an ArduPilot repo, though the C++ flight-code rules (parameter names, zeroed new) have nothing to hold onto in a definition file. Default branch master. A definition is effectively permanent once nodes ship with it: changing an existing type's fields, their order or bit lengths changes its data type signature and breaks every node built against the old one, so a change to a released type needs a new type or a compatible extension (new fields only at the end, with the old encoding still decoding). Check that a new type's ID sits in the right range and does not collide (README: broadcast messages [0, 20000) standard, [20000, 21000) vendor; services [0, 100) standard, [200, 256) vendor; list_ids.py lists them), that the message fits a sensible number of CAN frames, and that units and constants are documented in the definition. CI (test_regression.yml) runs tests/test_regression.sh, which generates C with DroneCAN/dronecan_dsdlc and runs its encode/decode regression test; the script pip-installs packages and clones dronecan_dsdlc and libcanard next to the checkout, so instead clone both into $REVIEW_SCRATCH and run python3 $REVIEW_SCRATCH/dronecan_dsdlc/dronecan_dsdlc.py --output $REVIEW_SCRATCH/dsdl_generated dronecan uavcan com ardupilot --run-test from the worktree (empy 3.3.4, pexpect and dronecan are installed). python3 test.py parses the namespaces with pydronecan."
+  },
+  {
+   "repo": "dronecan/dronecan_dsdlc",
+   "key": "dronecan_dsdlc",
+   "discovery": "explicit",
+   "post_comments": true,
+   "house_rules": "ardupilot",
+   "ci": true,
+   "added": "2026-12-04",
+   "notes": "The DSDL to C compiler used by ArduPilot and AP_Periph (a submodule of ardupilot at modules/DroneCAN/dronecan_dsdlc): dronecan_dsdlc.py with empy 3.3.4 templates under templates/ that emit the C encode/decode code for every message, plus a regression tester (dronecan_dsdlc_tester.py). DroneCAN is maintained alongside ArduPilot and reviewed as an ArduPilot repo, but the flight-code rules (AP_Param names, zeroed new) do not apply to the Python. Default branch master. A template change alters the generated code of every message on every board, so check the generated C, its size and its wire compatibility, not just the Python. CI: test_linux.yml, test_windows.yml and test_regression.yml; the regression run is python3 dronecan_dsdlc.py --output <dir> dronecan uavcan com ardupilot --run-test from a DSDL checkout (clone dronecan/DSDL and dronecan/libcanard into $REVIEW_SCRATCH; empy 3.3.4, pexpect and dronecan are installed)."
+  },
+  {
+   "repo": "dronecan/dronecan_dsdljs",
+   "key": "dronecan_dsdljs",
+   "discovery": "explicit",
+   "post_comments": true,
+   "house_rules": "ardupilot",
+   "ci": true,
+   "added": "2026-12-04",
+   "notes": "Generates JavaScript bindings for the DroneCAN DSDL (dronecan_dsdljs.py and its pack/unpack generators, examples, test/). DroneCAN is maintained alongside ArduPilot and reviewed as an ArduPilot repo, but the C++ flight-code rules do not apply: judge the Python and JavaScript on their own conventions. Default branch main. One CI workflow, bindings.yml. Generated pack/unpack code must agree with the C encoding from dronecan/dronecan_dsdlc bit for bit."
+  },
+  {
+   "repo": "dronecan/dronecan.github.io",
+   "key": "dronecan.github.io",
+   "discovery": "explicit",
+   "post_comments": true,
+   "house_rules": "ardupilot",
+   "ci": false,
+   "added": "2026-12-04",
+   "notes": "The dronecan.org website, a Jekyll site in Markdown: the DroneCAN specification (Specification/), implementation and hardware design guides, and GUI tool docs. Its one submodule is dronecan/DSDL. DroneCAN is maintained alongside ArduPilot and reviewed as an ArduPilot repo; review it like the ArduPilot wiki, for technical accuracy against DSDL, libcanard and pydronecan, broken links and Markdown/Jekyll syntax. The C++ rules do not apply. Default branch master, no GitHub Actions."
+  },
+  {
+   "repo": "dronecan/gui_tool",
+   "key": "gui_tool",
+   "discovery": "explicit",
+   "post_comments": true,
+   "house_rules": "ardupilot",
+   "ci": true,
+   "added": "2026-12-04",
+   "notes": "The DroneCAN GUI Tool, a PyQt desktop app (dronecan_gui_tool/) built on pydronecan, with Windows, macOS and Python packaging workflows (winbuild.yml, macbuild.yml, python-package.yml, python-publish.yml). DroneCAN is maintained alongside ArduPilot and reviewed as an ArduPilot repo, but the C++ flight-code rules do not apply: judge it as Python and Qt. Default branch master. It configures and updates firmware on real CAN nodes, so parameter and firmware-update paths matter most."
+  },
+  {
+   "repo": "dronecan/libcanard",
+   "key": "libcanard",
+   "discovery": "explicit",
+   "post_comments": true,
+   "house_rules": "ardupilot",
+   "ci": true,
+   "added": "2026-12-04",
+   "notes": "The minimal C DroneCAN stack (canard.c, canard.h, the C++ wrapper under canard/, drivers/ for STM32, AVR, SocketCAN and others), used by AP_Periph and many third-party nodes, and a submodule of ardupilot at modules/DroneCAN/libcanard. DroneCAN is maintained alongside ArduPilot and reviewed as an ArduPilot repo: judge it as ArduPilot C, but there is no AP_Param and no ArduPilot allocator in it, so those rules do not apply. Default branch master. It runs on small MCUs: RAM, stack and the memory-pool allocator are tight, transfer reassembly and CRC/signature handling are where wire-compatibility bugs live, and the API is used by out-of-tree code. CI: canard.yml (unit tests under tests/, run_test.sh) and examples.yml."
+  },
+  {
+   "repo": "dronecan/libdronecan",
+   "key": "libdronecan",
+   "discovery": "explicit",
+   "post_comments": true,
+   "house_rules": "ardupilot",
+   "ci": false,
+   "added": "2026-12-04",
+   "notes": "A C++ DroneCAN library with platform layers (DC_PAL_ArduPilot, DC_PAL_ChibiOS, DC_PAL_Posix, DC_PAL_Empty), a data interface and a router, built with CMake. Submodules: CubePilot ChibiOS and DSDL forks, dronecan_dsdlc, libcanard and googletest; one ChibiOS URL is ssh (git@github.com:), which an anonymous clone cannot fetch, so say so rather than blame a PR. DroneCAN is maintained alongside ArduPilot and reviewed as an ArduPilot repo: judge it as ArduPilot C++. Default branch master, no GitHub Actions, quiet since 2023."
+  },
+  {
+   "repo": "dronecan/libuavcan",
+   "key": "libuavcan",
+   "discovery": "explicit",
+   "post_comments": true,
+   "house_rules": "ardupilot",
+   "ci": false,
+   "added": "2026-12-04",
+   "notes": "The legacy C++ UAVCAN v0 / DroneCAN library (libuavcan/, platform drivers under libuavcan_drivers/, its own DSDL compiler under libuavcan/dsdl_compiler), with dronecan/DSDL and dronecan/pydronecan as submodules. DroneCAN is maintained alongside ArduPilot and reviewed as an ArduPilot repo: judge it as ArduPilot C++, but ArduPilot no longer uses it (it moved to libcanard), so check whether a change still matters to anyone. Default branch main, no GitHub Actions (only a stale .travis.yml), quiet since 2023."
+  },
+  {
+   "repo": "dronecan/pydronecan",
+   "key": "pydronecan",
+   "discovery": "explicit",
+   "post_comments": true,
+   "house_rules": "ardupilot",
+   "ci": true,
+   "added": "2026-12-04",
+   "notes": "The Python DroneCAN library (dronecan/ on PyPI): DSDL parsing and code generation, the node and transport layer (SocketCAN, SLCAN, MAVLink CAN forwarding) and utilities used by gui_tool and by ArduPilot's own DroneCAN tooling; a submodule of ardupilot at modules/DroneCAN/pydronecan. DroneCAN is maintained alongside ArduPilot and reviewed as an ArduPilot repo, but the C++ flight-code rules do not apply: judge it as Python. Default branch master. Its DSDL parser decides data type signatures, so a parser change must agree with dronecan_dsdlc. CI: python-package.yml (tests under test/) and python-publish.yml."
   },
   {
    "repo": "RsyncProject/rsync",
