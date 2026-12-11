@@ -57,6 +57,7 @@ ul.findings li{margin:8px 0}
 .f-issue .tag{background:#bc4c00}
 .f-note .tag{background:#0969da}
 .f-good .tag{background:#1a7f37}
+.fid{font-family:monospace;font-size:85%;color:#57606a;margin-right:6px}
 .v-approve{color:#1a7f37;font-weight:700}
 .v-comment{color:#9a6700;font-weight:700}
 .v-request{color:#cf222e;font-weight:700}
@@ -233,12 +234,29 @@ def core(bundle):
             + "<span>Reviewed by: Claude + Codex cold pass + Codex validation, reconciled by Claude</span>"
             + ("<span>Reviewed " + escape(date) + "</span>" if date else "") + "</p>\n")
     out += '<p class="summary">' + escape(final.get("summary", "")) + "</p>\n"
-    findings = [x for x in final.get("outcomes", []) if x.get("disposition") != "refuted"]
+    outcomes = final.get("outcomes", [])
+    # A merged finding is reported once, on the finding it was merged into,
+    # as the verdict counts it (review_schema: outcomes not refuted or
+    # merged). Showing it again gave the same blocker two or three items.
+    target = {x.get("id"): x.get("target") for x in outcomes if x.get("disposition") == "merged"}
+    also = {}
+    for ident in target:
+        survivor, seen = ident, set()
+        while survivor in target and survivor not in seen:   # the schema forbids cycles
+            seen.add(survivor)
+            survivor = target[survivor]
+        also.setdefault(survivor, []).append(ident)
+    findings = [x for x in outcomes if x.get("disposition") not in ("refuted", "merged")]
     if findings:
         out += '<ul class="findings">\n'
         for x in findings:
             cls, tag = FINDING[(bool(x.get("blocking")), bool(x.get("actionable")))]
+            # the id, because rationales refer to one another by it
+            ident = escape(str(x.get("id", "")))
+            if also.get(x.get("id")):
+                ident += " (also " + ", ".join(escape(str(i)) for i in also[x.get("id")]) + ")"
             out += ('<li class="' + cls + '"><span class="tag">' + tag + "</span> "
+                    + '<span class="fid">' + ident + "</span> "
                     + escape(x.get("rationale", "")) + "</li>\n")
         out += "</ul>\n"
     out += markdown(final.get("section_md", ""))

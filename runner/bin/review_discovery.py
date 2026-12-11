@@ -1,6 +1,7 @@
 """Finite discovery snapshots and per-claim refresh, without GitHub mutations."""
 
 import base64
+import copy
 from datetime import datetime, timedelta
 import importlib.util
 from pathlib import Path
@@ -107,6 +108,9 @@ class Discovery:
         self._clone_locks = {}
         self._swept = None
         self._comments = {}
+        # a finished job's log never changes (a re-run is a new job id), so
+        # the pins parsed from it are kept for this discovery's lifetime
+        self._pin_logs = {}
         self.unparsed = []          # manifest keys no repository claims
 
     def swept(self):
@@ -793,6 +797,7 @@ class Discovery:
             destinations += [self.followup_page()]
         else:
             destinations += [f"page:{endpoint}/UserReviews/{quote(mode.lstrip('@'), safe='')}.html"]
+        ci, checks = self.ci_state(repo, head)
         candidate = dict(
             pr=pr,
             repository=repo,
@@ -808,7 +813,7 @@ class Discovery:
             labels=labels,
             draft=meta["draft"],
             open=meta["state"] == "open",
-            ci=self.ci(repo, head),
+            ci=ci,
             previous_comment=previous,
             previous_section=old.get("section"),
             previous_manifest_head=old.get("head"),
@@ -872,6 +877,9 @@ class Discovery:
                 return classify("REUSE", "head already told")
         elif mode != "pr" and same_head(head, old.get("head")):
             return classify("REUSE", "manifest head unchanged")
+        # Like the thread, the pin check's log (a whole job log, through gh and
+        # past the HTTP cache) is read only for a PR that will be reviewed.
+        self.add_pin_check(candidate["ci"], repo, checks)
         try:
             self.snapshot_diff(candidate, previous["told_head"] if mode == "followup" else None)
         except (OSError, subprocess.TimeoutExpired) as error:
@@ -879,6 +887,13 @@ class Discovery:
         return candidate
 
     def ci(self, repo, head):
+        result, checks = self.ci_state(repo, head)
+        self.add_pin_check(result, repo, checks)
+        return result
+
+    def ci_state(self, repo, head):
+        """CI's overall state on head, and the check runs it came from (None
+        when they could not be read)."""
         observed = datetime.now(ZoneInfo("UTC")).isoformat()
         try:
             status = self.gh.request(f"repos/{repo}/commits/{head}/status")
@@ -902,8 +917,54 @@ class Discovery:
                 else "none"
             )
         except OSError:
-            value = "unknown"
-        return dict(state=value, head=head, at=observed)
+            value, checks = "unknown", None
+        return dict(state=value, head=head, at=observed), checks
+
+    def add_pin_check(self, result, repo, checks):
+        job = (self.repos.get(repo.lower()) or {}).get("pin_check")
+        if job and checks is not None:
+            result["pin_check"] = self.pin_check(repo, job, checks)
+
+    # A failed submodule pin in ArduPilot's check_branch_conventions.py log:
+    #   <stamp> \x1b[31m✗\x1b[0m <commit> references <path>@<sha>: <why>
+    # SKIP (~) and PASS (✓) lines have the same shape and are not failures.
+    PIN_FAIL = re.compile(r"^(?:\S+ )?(?:\x1b\[[0-9;]*m)?\u2717(?:\x1b\[[0-9;]*m)? ([0-9a-f]{7,40}) "
+                          r"references ([\w./-]{1,200})@([0-9a-f]{7,40}): (.*)$", re.M)
+    # "(it is ahead of master)" before ArduPilot's 182796ab64f (2026-11-17);
+    # CI runs the PR head's copy of the script, so older branches still say it
+    PIN_REASON = (("(diverged)", "diverged"), ("(it is ahead", "ahead"),
+                  ("not found in canonical repo", "missing"))
+
+    def pin_check(self, repo, job, checks):
+        """The pins CI's submodule check failed on this head, read from the log
+        of the job named for the repository (repos.json pin_check). The job
+        fails for many other reasons, and the check passes when GitHub's API
+        errors, so only a pin its log reports as failed shows CI caught it.
+        failures is None when the log could not be read. Only fixed-format
+        fields are kept: the log echoes paths from the PR's own .gitmodules."""
+        runs = [x for x in checks if x.get("name") == job]
+        if not runs:
+            return dict(job=job, state="missing", failures=None)
+        run = max(runs, key=lambda x: x.get("id", 0))       # a re-run is the newer id
+        if run.get("status") != "completed":
+            return dict(job=job, state="running", failures=None)
+        if run.get("conclusion") != "failure":
+            return dict(job=job, state=run.get("conclusion") or "unknown", failures=[])
+        key = (repo.lower(), run.get("id"))
+        if key in self._pin_logs:
+            return dict(job=job, state="failure", failures=copy.deepcopy(self._pin_logs[key]))
+        try:
+            log = self.gh.job_log(repo, run["id"])
+        except (OSError, KeyError, ValueError) as error:
+            return dict(job=job, state="failure", failures=None, error=str(error)[:200])
+        failures = []
+        for m in self.PIN_FAIL.finditer(log):
+            reason = next((name for text, name in self.PIN_REASON if text in m[4]), "other")
+            failure = dict(commit=m[1], path=m[2], sha=m[3], reason=reason)
+            if failure not in failures:
+                failures.append(failure)
+        self._pin_logs[key] = copy.deepcopy(failures)
+        return dict(job=job, state="failure", failures=failures)
 
     def snapshot_diff(self, candidate, old=None):
         clone = self.config.get("reference_clones", {}).get(candidate["repository"])

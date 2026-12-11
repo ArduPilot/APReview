@@ -901,6 +901,30 @@ M.extend([('ghwritegate', 'runner/bin/review_github.py', 'if not reading and not
   'runner/bin/review_render.py',
   'if any(item not in sections for item in expected):',
   'if False:'),
+ ('pinfailonly',
+  'runner/bin/review_discovery.py',
+  r'(?:\x1b\[[0-9;]*m)?\u2717(?:\x1b\[[0-9;]*m)?',
+  r'(?:\x1b\[[0-9;]*m)?\S(?:\x1b\[[0-9;]*m)?'),
+ ('pinjobfailed',
+  'runner/bin/review_discovery.py',
+  'if run.get("conclusion") != "failure":',
+  'if False:'),
+ ('pinreuse',
+  'runner/bin/review_discovery.py',
+  'ci, checks = self.ci_state(repo, head)',
+  'ci, checks = self.ci(repo, head), None'),
+ ('pincache',
+  'runner/bin/review_discovery.py',
+  'if key in self._pin_logs:',
+  'if False:'),
+ ('pinaheadold',
+  'runner/bin/review_discovery.py',
+  '("(it is ahead", "ahead")',
+  '("(it is ahead)", "ahead")'),
+ ('rendermerged',
+  'runner/bin/review_render.py',
+  'if x.get("disposition") not in ("refuted", "merged")]',
+  'if x.get("disposition") != "refuted"]'),
  ('publisheddigest',
   'runner/bin/review_delivery.py',
   'if served["page_digest"] != expected["page_digest"]:',
@@ -1005,6 +1029,12 @@ REGRESSION.update({'boardack': 'BoardContract.test_mismatched_readback_is_not_su
  'publisheddigest': 'LocalPublication.test_http_success_with_wrong_page_digest_is_not_publication',
  'publishretained': 'LocalPublication.test_comment_requires_retained_generation_page',
  'renderidentity': 'RenderContract.test_digest_and_section_identity_are_checked',
+ 'pinfailonly': 'PinCheck.test_only_pins_the_log_reports_as_failed_are_listed',
+ 'pinjobfailed': 'PinCheck.test_a_job_that_did_not_fail_is_not_read',
+ 'pinreuse': 'PinCheck.test_the_log_is_read_only_for_a_pr_that_will_be_reviewed_and_only_once',
+ 'pincache': 'PinCheck.test_the_log_is_read_only_for_a_pr_that_will_be_reviewed_and_only_once',
+ 'pinaheadold': 'PinCheck.test_only_pins_the_log_reports_as_failed_are_listed',
+ 'rendermerged': 'RenderContract.test_a_merged_finding_is_shown_once_on_its_survivor_with_ids',
  'renderpagedigest': 'RenderContract.test_digest_and_section_identity_are_checked',
  'rendersectiondigest': 'RenderContract.test_section_digest_is_checked_even_with_valid_page_digest',
  'saveratelimit': 'PhaseController.test_save_does_not_rewrite_unchanged_state_every_tick'})
@@ -1365,6 +1395,9 @@ def main():
     selected = [m for m in M if not only or m[0] in only]
     test_env = {"HOME": home, "PATH": "/usr/bin:/bin", "TMPDIR": work,
                 "PYTHONDONTWRITEBYTECODE": "1"}
+    # a machine without /data/review runs the tests under REVIEW_TEST_DIR
+    if os.environ.get("REVIEW_TEST_DIR"):
+        test_env["REVIEW_TEST_DIR"] = os.environ["REVIEW_TEST_DIR"]
     tests = sorted(t for t in os.listdir(os.path.join(SRC, "runner/tests"))
                    if t.startswith("test_") and t.endswith(".py"))
     try:

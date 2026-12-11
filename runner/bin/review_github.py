@@ -268,8 +268,17 @@ class GitHub:
                 state["done"] = True
             watchdog.cancel()
 
+    def job_log(self, repo, job, deadline=None):
+        """An Actions job's log, as text. GitHub answers with a redirect to a
+        presigned URL in its blob storage. The pinned connection rightly
+        refuses to follow that, since it would carry the token there; gh
+        follows it and sends no token to the storage host."""
+        return self.request(f"repos/{repo}/actions/jobs/{int(job)}/logs", text=True,
+                            deadline=deadline, via_gh=True)
+
     def request(
-        self, endpoint, *, account="read", method="GET", payload=None, deadline=None, text=False
+        self, endpoint, *, account="read", method="GET", payload=None, deadline=None, text=False,
+        via_gh=False,
     ):
         query = (payload or {}).get("query", "").lstrip()
         kind = review_metrics.github_class(endpoint, method, query)
@@ -325,8 +334,8 @@ class GitHub:
             # only the read account: identity checks and writes for the
             # comment and project accounts go through gh, with the
             # credentials gh holds at that moment
-            if (self.http_cache and method == "GET" and endpoint != "graphql" and self.mode != "replay"
-                    and account == "read" and not settings):
+            if (self.http_cache and not via_gh and method == "GET" and endpoint != "graphql"
+                    and self.mode != "replay" and account == "read" and not settings):
                 try:
                     response = self.http_get(endpoint, account, env, timeout, text)
                     review_metrics.count("github", kind, time.monotonic() - started)
