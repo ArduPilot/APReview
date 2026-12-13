@@ -41,6 +41,8 @@ OWNED = {
     "held", "handoff", "legacy-facts.json", "quota.json", "stub-deliveries",
     "drain.lock", "drain-last.json", "http-cache", "receipts.db", "receipts.db-wal", "receipts.db-shm",
     "recovered.json", "followup-coverage.json",
+    # review-shadow.py prunes its own
+    "shadow",
 }
 # Caches agents made inside the store before passes were given shared ones
 # under $REVIEW_ROOT/cache are litter like the rest once they go quiet.

@@ -64,6 +64,11 @@ REVIEW_PUBLIC_URL="https://reviews.example.org"
 #REVIEW_CODEX_FALLBACK_MODEL="gpt-5.6-sol"
 #REVIEW_CODEX_FALLBACK_EFFORT="medium"
 #REVIEW_CODEX_FALLBACK_HOME="$HOME/review.auth/codex-personal"
+# Shadow passes (review-shadow.py) rerun a finished cold pass on this model
+# through the Antigravity CLI (agy, logged in on this box) inside bwrap, for
+# comparison only.
+#REVIEW_SHADOW_MODEL="gemini-4-neon-high"
+#REVIEW_SHADOW_TIMEOUT=3600
 # GitHub writes stay disabled in the new adapter unless explicitly enabled.
 #REVIEW_GITHUB_WRITES=1
 #REVIEW_PROJECT_ID="<ProjectV2 node id>"

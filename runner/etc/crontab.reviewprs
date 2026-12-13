@@ -74,6 +74,9 @@ MAILTO=""
 # 40 minutes for a gap between them, then stops deleting after its time
 # budget; a run starting meanwhile waits for it.
 35 * * * *   nice ionice -c3 $HOME/review/bin/review-gc.py --apply --legacy --stats >> $HOME/review/logs/gc.log 2>&1
+# Shadow passes (review-shadow.py): a finished cold pass rerun on a candidate
+# model, for comparison only; one at a time, results under data/shadow.
+20 * * * *   . $HOME/review/bin/review-env.sh >/dev/null 2>&1; $HOME/review/bin/review-shadow.py run >> $HOME/review/logs/shadow.log 2>&1
 # Pass context metrics (review-context.py), for passes whose guardian has
 # exited, apart from the passes so it can never hold their locks.
 */10 * * * *   nice $HOME/review/bin/review-context.py >> $HOME/review/logs/context.log 2>&1
