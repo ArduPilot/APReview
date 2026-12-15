@@ -68,6 +68,16 @@ class Candidates(unittest.TestCase):
         shadow.record(dict(pr="pr:ardupilot/ardupilot#1", head="h1"))
         self.assertEqual(self.names(), [])
 
+    def test_a_chosen_attempt_runs_whatever_its_age_but_must_be_eligible(self):
+        old = self.attempt("old", age=shadow.HOURS * 3600 + 600)
+        shadow.record(dict(pr="pr:ardupilot/ardupilot#old", head="hold"))
+        primary = self.attempt("primary", kind="primary")
+        with mock.patch.object(shadow, "shadow", return_value={}) as run:
+            self.assertEqual(shadow.run(str(primary)), 1)
+            run.assert_not_called()
+            self.assertEqual(shadow.run(str(old)), 0)
+            self.assertEqual(run.call_args[0][0], old)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ comparison only. Nothing here feeds a review; results stay under
 REVIEW_DATA/shadow, which nothing else reads.
 
   review-shadow.py run       one pass on the newest cold attempt not yet shadowed
+  review-shadow.py run DIR   one pass on the cold attempt in DIR, whatever its age
   review-shadow.py report    how the shadow passes compared with Codex and the final review
 
 Settings (local.conf): REVIEW_SHADOW_MODEL (gemini-4-neon-high), REVIEW_SHADOW_TIMEOUT
@@ -54,8 +55,22 @@ def record(entry):
         stream.write(json.dumps(entry, sort_keys=True) + "\n")
 
 
+def eligible(attempt, job):
+    """A finished, valid cold attempt of a public repository."""
+    if not job or job.get("kind") != "cold" or job.get("mode") == "rsync" \
+            or job.get("repository", "").lower() in EXCLUDED:
+        return False
+    if (load(attempt / "status.json") or {}).get("state") != "terminal" or not job.get("reference_clone"):
+        return False
+    try:
+        cold = review_schema.read_result(attempt / "cold.json", job)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return not review_schema.submodules_missing(cold)
+
+
 def candidates():
-    """Finished cold attempts of public repositories, newest first."""
+    """Eligible cold attempts of the last HOURS not yet shadowed, newest first."""
     cutoff = time.time() - HOURS * 3600
     seen = {(e["pr"], e["head"]) for e in ledger()}
     found = []
@@ -65,20 +80,9 @@ def candidates():
                 continue
         except OSError:
             continue
-        attempt = job_path.parent
         job = load(job_path)
-        if not job or job.get("kind") != "cold" or job.get("mode") == "rsync" \
-                or job.get("repository", "").lower() in EXCLUDED or (job["pr"], job["head"]) in seen:
-            continue
-        if (load(attempt / "status.json") or {}).get("state") != "terminal" or not job.get("reference_clone"):
-            continue
-        try:
-            cold = review_schema.read_result(attempt / "cold.json", job)
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-        if review_schema.submodules_missing(cold):
-            continue
-        found.append((job_path.stat().st_mtime, attempt, job))
+        if job and (job["pr"], job["head"]) not in seen and eligible(job_path.parent, job):
+            found.append((job_path.stat().st_mtime, job_path.parent, job))
     return [(a, j) for _, a, j in sorted(found, key=lambda f: f[0], reverse=True)]
 
 
@@ -195,7 +199,7 @@ def prune():
             shutil.rmtree(path, ignore_errors=True)
 
 
-def run():
+def run(target=None):
     SHADOW.mkdir(exist_ok=True)
     with open(SHADOW / "lock", "w") as lock:
         try:
@@ -204,11 +208,19 @@ def run():
             print("shadow: a pass is still running")
             return 0
         prune()
-        found = candidates()
-        if not found:
-            print("shadow: no unshadowed cold attempt in the last %g hours" % HOURS)
-            return 0
-        attempt, job = found[0]
+        if target:
+            # a chosen attempt, whatever its age and even if shadowed before
+            attempt = Path(target).resolve()
+            job = load(attempt / "job.json")
+            if not eligible(attempt, job):
+                print("shadow: %s is not a finished, valid cold attempt of a public repository" % attempt)
+                return 1
+        else:
+            found = candidates()
+            if not found:
+                print("shadow: no unshadowed cold attempt in the last %g hours" % HOURS)
+                return 0
+            attempt, job = found[0]
         print("shadow: %s at %s from %s on %s" % (job["pr"], job["head"][:10], attempt, MODEL), flush=True)
         entry = shadow(attempt, job)
         print("shadow: %s" % json.dumps({k: entry.get(k) for k in ("exit", "seconds", "valid", "error", "shadow_result")}))
@@ -230,8 +242,8 @@ def report():
 
 
 def main(argv):
-    if argv == ["run"]:
-        return run()
+    if argv[:1] == ["run"] and len(argv) <= 2:
+        return run(*argv[1:])
     if argv == ["report"]:
         return report()
     print(__doc__.strip(), file=sys.stderr)
