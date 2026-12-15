@@ -14,6 +14,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -28,6 +29,7 @@ from review_store import Store, atomic
 DATA = Path(os.environ.get("REVIEW_DATA", os.path.expanduser("~/review/data")))
 SHADOW = DATA / "shadow"
 LEDGER = SHADOW / "ledger.jsonl"
+PAUSE = SHADOW / "paused.json"
 MODEL = os.environ.get("REVIEW_SHADOW_MODEL", "gemini-4-neon-high")
 TIMEOUT = float(os.environ.get("REVIEW_SHADOW_TIMEOUT", "3600"))
 HOURS = float(os.environ.get("REVIEW_SHADOW_HOURS", "6"))
@@ -177,6 +179,7 @@ def shadow(attempt, job):
             entry["usage"] = json.loads((path / "payload.log").read_text().strip().splitlines()[-1])["result"]["usage"]
         except (OSError, ValueError, KeyError, IndexError, TypeError):
             pass
+        entry["paused_until"] = quota_reset(path / "payload.log")
         try:
             entry["shadow_result"] = summary(review_schema.read_result(path / "cold.json", job))
             entry["valid"] = True
@@ -187,8 +190,28 @@ def shadow(attempt, job):
     finally:
         review_inference.cleanup(store, job)
     entry["codex_result"] = summary(load(attempt / "cold.json"))
-    record(entry)
+    if entry.get("paused_until"):
+        # not a result: leave the attempt for a pass once the quota is back
+        atomic(PAUSE, dict(until=entry["paused_until"], error=entry.get("error")))
+    else:
+        entry.pop("paused_until", None)
+        record(entry)
     return entry
+
+
+def quota_reset(log):
+    """When an exhausted quota is due back, from agy's error, or None."""
+    try:
+        text = log.read_text(errors="replace")
+    except OSError:
+        return None
+    if "RESOURCE_EXHAUSTED" not in text and "quota reached" not in text:
+        return None
+    match = re.search(r"Resets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", text)
+    if not match or not any(match.groups()):
+        return time.time() + 3600
+    h, m, s = (int(g or 0) for g in match.groups())
+    return time.time() + h * 3600 + m * 60 + s
 
 
 def prune():
@@ -208,6 +231,10 @@ def run(target=None):
             print("shadow: a pass is still running")
             return 0
         prune()
+        until = (load(PAUSE) or {}).get("until", 0)
+        if time.time() < until:
+            print("shadow: %s quota exhausted until %s" % (MODEL, time.strftime("%Y-%m-%d %H:%M", time.localtime(until))))
+            return 0
         if target:
             # a chosen attempt, whatever its age and even if shadowed before
             attempt = Path(target).resolve()

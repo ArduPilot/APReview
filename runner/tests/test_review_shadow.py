@@ -78,6 +78,21 @@ class Candidates(unittest.TestCase):
             self.assertEqual(shadow.run(str(old)), 0)
             self.assertEqual(run.call_args[0][0], old)
 
+    def test_an_exhausted_quota_pauses_passes_until_its_reset(self):
+        log = self.data / "payload.log"
+        log.write_text('AGY_ERROR: {"status":"RESOURCE_EXHAUSTED"} Individual quota reached. Resets in 2h30m5s.\n')
+        self.assertAlmostEqual(shadow.quota_reset(log), time.time() + 9005, delta=5)
+        log.write_text('{"event":"result","result":{"status":"DONE"}}\n')
+        self.assertIsNone(shadow.quota_reset(log))
+        p = mock.patch.object(shadow, "PAUSE", self.data / "shadow" / "paused.json")
+        p.start()
+        self.addCleanup(p.stop)
+        shadow.atomic(shadow.PAUSE, dict(until=time.time() + 600))
+        self.attempt("1")
+        with mock.patch.object(shadow, "shadow") as run:
+            self.assertEqual(shadow.run(), 0)
+            run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
