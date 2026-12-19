@@ -24,10 +24,8 @@ def prepare(store, path, job, config):
 
 
 def _prepare(store, path, job, config):
-    provider = config["providers"][job["provider"]]
     reference = Path(config["reference_clones"][job["repository"]]).resolve()
     worktree = path / "wt"
-    logs = path / "buildlogs"
     deadline = time.monotonic() + config.get("permit_timeout", 120)
     lock = acquire(store.locks, "refresh", deadline, shared=True)
     if lock is None:
@@ -57,6 +55,15 @@ def _prepare(store, path, job, config):
             timeout=max(1, deadline - time.monotonic()),
             pass_fds=(lock.fd,),
         )
+    configure_attempt(store, path, job, config)
+
+
+def configure_attempt(store, path, job, config):
+    """Configure a pass after its caller has populated the pinned worktree."""
+    provider = config["providers"][job["provider"]]
+    reference = Path(config["reference_clones"][job["repository"]]).resolve()
+    worktree = path / "wt"
+    logs = path / "buildlogs"
     mkdir(logs)
     scratch = path / "scratch"
     mkdir(scratch)
