@@ -341,6 +341,17 @@
    "notes": "The Python DroneCAN library (dronecan/ on PyPI): DSDL parsing and code generation, the node and transport layer (SocketCAN, SLCAN, MAVLink CAN forwarding) and utilities used by gui_tool and by ArduPilot's own DroneCAN tooling; a submodule of ardupilot at modules/DroneCAN/pydronecan. DroneCAN is maintained alongside ArduPilot and reviewed as an ArduPilot repo, but the C++ flight-code rules do not apply: judge it as Python. Default branch master. Its DSDL parser decides data type signatures, so a parser change must agree with dronecan_dsdlc. CI: python-package.yml (tests under test/) and python-publish.yml."
   },
   {
+   "repo": "ArduPilot/AP_Cloud",
+   "key": "AP_Cloud",
+   "discovery": "explicit",
+   "post_comments": true,
+   "house_rules": "none",
+   "default_branch": "main",
+   "ci": false,
+   "added": "2026-12-21",
+   "notes": "A self-hosted fleet data server for ArduPilot vehicles. Default branch is main, not master. On main it is a small, little-maintained Node.js/Express app (index.js, pug views under views/, config/default.json) that pulls logs from vehicles over ssh/rsync and runs pymavlink tools on them; package.json has no real test script. PR #4 replaces it with a Python FastAPI app (app/, SQLAlchemy with alembic migrations, Jinja templates, tus resumable uploads, Google sign-in) integrated with ArduPilot/SupportProxy; once that lands, pyproject.toml defines it and its tests run with pip install -e '.[test]' and pytest (in a venv under $REVIEW_SCRATCH; ffmpeg/ffprobe are needed by the video processor tests). There are no GitHub Actions workflows, so gh pr checks has nothing to read and should say so rather than report a failure. It is a network service that stores flight logs and user data, so check authentication and per-user permissions on every route, upload size and path handling, and that secrets stay out of the repository. Judge it against Python/web conventions; the ArduPilot C++ house rules do not apply."
+  },
+  {
    "repo": "RsyncProject/rsync",
    "key": "rsync",
    "discovery": "rsync-mode",
