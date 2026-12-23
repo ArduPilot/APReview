@@ -145,8 +145,8 @@ echo "=============================================================="
 # spends quota or touches an account, so it loses nothing by waiting.
 # The role a run selected, for the children that take their own readings.
 export REVIEW_ROLE="$ROLE"
-CLAUDE_MODEL="${REVIEW_CLAUDE_MODEL:-claude-opus-5-5}"
-[ "$CLAUDE_MODEL" = "claude-opus-5-5" ] || \
+CLAUDE_MODEL="${REVIEW_CLAUDE_MODEL:-claude-opus-5-6}"
+[ "$CLAUDE_MODEL" = "claude-opus-5-6" ] || \
     echo "model: $CLAUDE_MODEL (overridden by REVIEW_CLAUDE_MODEL)"
 if ! clear_inherited_credentials; then
     echo "FATAL: these could not be removed from the environment and would"
@@ -672,7 +672,7 @@ START=$(date +%s)
 #
 # REVIEW_CLAUDE_MODEL overrides it for one run: how a new model is tried on real
 # work, and how to drop back to the previous one without an edit and a deploy -
-#     REVIEW_CLAUDE_MODEL=claude-opus-5 review-now.sh <pr>
+#     REVIEW_CLAUDE_MODEL=claude-opus-5-5 review-now.sh <pr>
 # The default is the pin, and an unset or empty variable changes nothing, so
 # this cannot become a way for the model to drift quietly.
 #
@@ -680,6 +680,8 @@ START=$(date +%s)
 # an older CLI accepts it, then assumes a 200k context window and auto-compacts
 # to fit, which on a three-hour sweep would be silent and awful. blu6 was on
 # 2.1.274, which did not, and was upgraded to 2.1.283 first.
+# Moved to opus 5.6 on 2026-12-24. blu6's 2.1.337 logs it as an unrecognized
+# model but gives it the full 1M window, so that needed no upgrade.
 # Again, immediately before the launch. The clear at the top of the run is five
 # minutes and several claude invocations ago, and one of them is this run's own
 # start probe: `claude -p /usage` takes the OAuth refresh lock, and if the

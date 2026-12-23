@@ -437,10 +437,10 @@ M = [
  ('scopeexplain', PRJ, '        raise GhError(_explain((p.stderr or p.stdout).strip()))\n    try:',
                        '        raise GhError((p.stderr or p.stdout).strip()[:400])\n    try:'),
  # the model is pinned, and the override cannot become a silent drift
- ('modelpin', RUN, 'CLAUDE_MODEL="${REVIEW_CLAUDE_MODEL:-claude-opus-5-5}"',
+ ('modelpin', RUN, 'CLAUDE_MODEL="${REVIEW_CLAUDE_MODEL:-claude-opus-5-6}"',
                    'CLAUDE_MODEL="${REVIEW_CLAUDE_MODEL:-claude-opus-5}"'),
  ('modelalias', RUN, '    --model "$CLAUDE_MODEL" \\', '    --model opus \\'),
- ('modelempty', RUN, 'CLAUDE_MODEL="${REVIEW_CLAUDE_MODEL:-claude-opus-5-5}"',
+ ('modelempty', RUN, 'CLAUDE_MODEL="${REVIEW_CLAUDE_MODEL:-claude-opus-5-6}"',
                      'CLAUDE_MODEL="$REVIEW_CLAUDE_MODEL"'),
  # --- the seven an adversarial review slipped past the suite on 2026-09-27 -----
  ('syncsearchpage', PRJ, '        if not info.get("hasNextPage"):\n            return', '        if True:\n            return'),

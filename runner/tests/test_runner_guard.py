@@ -227,7 +227,7 @@ fi''')
         cfg = json.load(open(frozen))
         self.assertEqual(cfg["providers"]["claude"]["home"], os.path.join(self.auth, "claude-personal"))
         self.assertEqual(cfg["providers"]["claude"]["permission_mode"], "auto")
-        self.assertEqual(cfg["providers"]["claude"]["model"], "claude-opus-5-5")
+        self.assertEqual(cfg["providers"]["claude"]["model"], "claude-opus-5-6")
         self.assertEqual(cfg["providers"]["codex"]["model"], "test-codex-pin")
         self.assertEqual(cfg["providers"]["codex"]["effort"], "xhigh")
         self.assertEqual(cfg["providers"]["codex"]["permission_mode"], "workspace-write")
@@ -505,15 +505,15 @@ fi''')
         # model, and another quota pool, without anyone noticing
         self.settings(self.AUTH_DENY)   # reach the launch line
         out = self.whole_run("followup", "--dry-run")
-        self.assertIn("--model claude-opus-5-5 ", out.stdout)
+        self.assertIn("--model claude-opus-5-6 ", out.stdout)
         self.assertNotIn("REVIEW_CLAUDE_MODEL", out.stdout)
 
     def test_an_override_moves_the_model_and_says_so(self):
         self.settings(self.AUTH_DENY)   # reach the launch line
         # to the previous model, which is also the rollback path
         out = self.whole_run("followup", "--dry-run",
-                             REVIEW_CLAUDE_MODEL="claude-opus-5")
-        self.assertIn("--model claude-opus-5 ", out.stdout)
+                             REVIEW_CLAUDE_MODEL="claude-opus-5-5")
+        self.assertIn("--model claude-opus-5-5 ", out.stdout)
         self.assertIn("overridden by REVIEW_CLAUDE_MODEL", out.stdout)
 
     def test_an_empty_override_is_not_an_override(self):
@@ -521,7 +521,7 @@ fi''')
         # an empty --model
         self.settings(self.AUTH_DENY)   # reach the launch line
         out = self.whole_run("followup", "--dry-run", REVIEW_CLAUDE_MODEL="")
-        self.assertIn("--model claude-opus-5-5 ", out.stdout)
+        self.assertIn("--model claude-opus-5-6 ", out.stdout)
         self.assertNotIn("overridden", out.stdout)
 
     def test_the_launch_really_uses_the_pinned_model(self):
@@ -534,7 +534,7 @@ fi''')
         self.whole_run("followup")          # not --dry-run: it reaches claude
         args = os.path.join(self.home, "launch-args")
         self.assertTrue(os.path.exists(args), "claude was never launched")
-        self.assertIn("--model claude-opus-5-5", open(args).read())
+        self.assertIn("--model claude-opus-5-6", open(args).read())
 
     def test_the_agent_inherits_no_lock_or_lease_descriptor(self):
         # the shell keeps the run lock and the account leases for the run; the
