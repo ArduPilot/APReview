@@ -25,7 +25,7 @@ from review_github import GitHub  # noqa: E402
 REPO = "ardupilot/ardupilot"
 SUPER = Path("/data/APM")
 SUPERVISOR = discovery.module("review-supervisor")
-DEFAULTS = {"claude": ["claude-opus-5-5", "high"], "codex": ["gpt-6.3-astra", "high"]}
+DEFAULTS = {"claude": ["claude-opus-5-6", "high"], "codex": ["gpt-6.3-astra", "high"]}
 
 
 def save(path, obj):
