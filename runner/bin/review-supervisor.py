@@ -1110,7 +1110,19 @@ class Supervisor:
             return
         if len(claim["selected"]) == 4:
             intents = self.intents(candidate, claim["generation"])
-            pointer = self.store.accept(self.owned[pr], pr, claim, intents)
+            try:
+                pointer = self.store.accept(self.owned[pr], pr, claim, intents)
+            except Exception as error:      # this PR's records, not the run
+                try:
+                    pointer = self.store.current(pr)
+                    stored = self.store.bundle(pr, pointer)["generation"] == claim["generation"]
+                except Exception:           # none, or damaged
+                    stored = False
+                if not stored:
+                    self.defer_damaged(pr, "acceptance failed: %s: %s" % (type(error).__name__, str(error)[:120]))
+                    return
+                # committed: recovery queues the deliveries it did not reach
+                print("acceptance: %s stored, but: %s" % (pr, str(error)[:200]), file=sys.stderr)
             state["publish"].update(
                 {x["target"]: "owed" for x in intents if x["kind"] == "publish"}
             )

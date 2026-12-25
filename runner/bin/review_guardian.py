@@ -404,7 +404,8 @@ def run(data, attempt, fd):
             status["result_status"] = result["status"]
             for relative in set(evidence_paths(result)):
                 evidence = (attempt / relative).resolve()
-                if not evidence.is_relative_to(attempt.resolve()) or not evidence.is_file():
+                if not evidence.is_relative_to(attempt.resolve()) or not evidence.is_file() or \
+                        evidence.is_relative_to(attempt.resolve() / "wt"):     # reached through a link
                     raise ValueError("missing or external evidence")
                 with open(evidence, "rb") as stream:
                     os.fsync(stream.fileno())

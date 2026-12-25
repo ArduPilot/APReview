@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from review_fixtures import BIN, PR, candidate, python, stop, until, workspace
+from review_fixtures import BIN, PR, candidate, complete_claim, python, stop, until, workspace
 from review_lock import try_lock
 from review_store import Store, StubAdapter, atomic, digest, read
 
@@ -1216,6 +1216,59 @@ class ReviewSupervisor(unittest.TestCase):
         supervisor.advance(PR)
         self.assertEqual(supervisor.states[PR]["review"], "claimed")
         self.assertIsNone(self.store.failures(PR))
+
+    def test_a_review_that_cannot_be_stored_defers_its_pr_alone(self):
+        supervisor = self._bare_supervisor(time.time() + 3600)
+        supervisor.project = Mock()
+        lock = try_lock(self.store.locks, PR)
+        self.addCleanup(lock.close)
+        claim = complete_claim(self.store, lock)
+        supervisor.owned[PR] = lock
+        supervisor.states[PR].update(review="reconciling", attempts={}, candidate=dict(candidate(), pr=PR))
+        supervisor.intents = Mock(return_value=[])
+        with patch.object(self.store, "_promote", side_effect=ValueError("missing or external evidence")):
+            supervisor.advance(PR)
+        self.assertEqual(supervisor.states[PR]["review"], "deferred")
+        self.assertIn("missing or external evidence", supervisor.states[PR]["reason"])
+        self.assertNotIn(PR, supervisor.owned)
+        self.assertTrue(lock.closed)
+        self.assertIn("acceptance failed", read(self.store.pr_dir(PR) / "pending.json")["reason"])
+        # the prepared claim is left for recovery to finish
+        with try_lock(self.store.locks, PR) as again:
+            self.assertEqual(self.store.claim(PR), dict(claim, prepared=[]))
+            self.store.recover_pr(again, PR)
+        self.assertEqual(self.store.current(PR)["generation"], 1)
+
+    def test_an_unreadable_pointer_defers_its_pr_alone(self):
+        for damage in ("{", '{"digest": "abc"}', "[1]", '{"generation": %d}'):
+            with self.subTest(damage=damage):
+                supervisor = self._bare_supervisor(time.time() + 3600)
+                with try_lock(self.store.locks, PR) as lock:
+                    claim = complete_claim(self.store, lock)
+                    (self.store.pr_dir(PR) / "current").write_text(damage.replace("%d", str(claim["generation"])))
+                    supervisor.owned[PR] = lock
+                    supervisor.states[PR].update(review="reconciling", attempts={}, candidate=dict(candidate(), pr=PR))
+                    supervisor.intents = Mock(return_value=[])
+                    supervisor.advance(PR)
+                self.assertEqual(supervisor.states[PR]["review"], "deferred")
+
+    def test_a_review_stored_before_its_deliveries_failed_is_accepted(self):
+        supervisor = self._bare_supervisor(time.time() + 3600)
+        supervisor.project = Mock()
+        lock = try_lock(self.store.locks, PR)
+        self.addCleanup(lock.close)
+        complete_claim(self.store, lock)
+        supervisor.owned[PR] = lock
+        supervisor.states[PR].update(review="reconciling", attempts={}, publish={}, candidate=dict(candidate(), pr=PR))
+        supervisor.intents = Mock(return_value=[dict(kind="publish", target="page:end/a")])
+        with patch.object(self.store, "rebuild", side_effect=OSError("disk full")):
+            supervisor.advance(PR)
+        self.assertEqual(supervisor.states[PR]["review"], "accepted")
+        self.assertEqual(supervisor.states[PR]["generation"], 1)
+        self.assertFalse((self.store.pr_dir(PR) / "pending.json").exists())
+        self.assertFalse(list((self.root / "outbox").glob("*.json")))
+        self.store.recover()
+        self.assertEqual(len(list((self.root / "outbox").glob("*.json"))), 1)
 
     def test_a_backed_off_pr_is_deferred_before_any_claim(self):
         supervisor = self._bare_supervisor(time.time() + 3600)

@@ -126,7 +126,7 @@ class LocalAPReview(unittest.TestCase):
         for name in ("missing", "alias", "wt/test"):
             result["outcomes"][0]["evidence"]["artifacts"] = [name]
             local.save(self.root / "final.json", result)
-            with self.assertRaisesRegex(ValueError, "missing or temporary"):
+            with self.assertRaisesRegex(ValueError, "missing or temporary|in the worktree"):
                 local.checked_result(self.root, job)
 
     def test_independent_worktrees_coverage_and_retry(self):

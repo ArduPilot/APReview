@@ -100,6 +100,26 @@ class ReviewGuardian(unittest.TestCase):
         (self.attempt / "review.json").unlink()
         self.assertEqual(set(scratch_waste(self.attempt)), {scratch / "build", scratch / "keep", scratch / "via"})
 
+    def linked_evidence(self, directory):
+        code = ("import os,sys; from pathlib import Path; sys.path.insert(0, %r); "
+                "from review_schema import canned; from review_store import atomic, read; "
+                "p = Path(os.environ['REVIEW_JOB_DIR']); (p / sys.argv[1]).mkdir(); (p / sys.argv[1] / 'x').write_text('x'); "
+                "(p / 'alias').symlink_to(sys.argv[1] + '/x'); r = canned(read(p / 'job.json')); "
+                "r['findings'] = [dict(id='primary:F1', kind='NOTE', severity='low', claim='c', status='VERIFIED', "
+                "location={'non_line_specific': True}, "
+                "evidence=dict(commands=[], artifacts=['alias'], configuration='c'))]; "
+                "atomic(p / 'review.json', r)" % str(BIN))
+        status = self.terminal(self.start([sys.executable, "-c", code, directory]))
+        self.assertEqual(status["exit"], 0)
+        return status["result_status"]
+
+    def test_evidence_linked_into_the_worktree_is_invalid(self):
+        # the worktree goes when the pass ends, and the evidence with it
+        self.assertEqual(self.linked_evidence("wt"), "invalid")
+
+    def test_evidence_linked_elsewhere_in_the_attempt_is_kept(self):
+        self.assertEqual(self.linked_evidence("kept"), "complete")
+
     def test_killed_payload_is_failure_and_releases_only_after_empty(self):
         child = self.start(behavior={"sleep": 2})
         status = self.running()

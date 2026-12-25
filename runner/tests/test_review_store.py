@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Replay each durable boundary instead of inferring success from leftover JSON."""
 import copy
+import errno
 import json
 from pathlib import Path
 import os
@@ -1278,6 +1279,96 @@ class ReviewStore(unittest.TestCase):
         self.store.recover_pr(self.lock, PR)
         proof = self.store.pr_dir(PR) / "generations/1/evidence/primary/proof.txt"
         self.assertEqual(proof.read_text(), "retained evidence")
+
+    def cite(self, claim, artifact):
+        """Make a complete claim's reconciliation cite this artifact."""
+        path = Path(claim["selected"]["reconciliation"])
+        job = read(path / "job.json")
+        job.update(finding_ids=["previous:1:0"], previous_ids=["previous:1:0"])
+        atomic(path / "job.json", job)
+        final = read(path / "final.json")
+        final["outcomes"] = [{"id": "previous:1:0", "blocking": False, "actionable": False, "disposition": "refuted",
+                              "rationale": "fixture", "evidence": {"commands": [], "artifacts": [artifact],
+                                                                   "configuration": "fixture"}}]
+        atomic(path / "final.json", final)
+
+    def test_a_prepared_claim_whose_evidence_is_gone_does_not_hold_its_pr(self):
+        # ardupilot#35354: an accepted result cited a file of its worktree,
+        # which was gone by promotion, and every recovery failed on it
+        inputs = candidate()
+        for n, artifact in enumerate(("wt/gone.lua", "scratch/gone.txt")):
+            with self.subTest(artifact=artifact):
+                claim = complete_claim(self.store, self.lock, run="run%d" % n, inputs=dict(inputs, head=str(n) * 40))
+                self.cite(claim, artifact)
+                self.store.save_claim(self.lock, PR, dict(claim, prepared=self.intents()))
+                self.store.recover_pr(self.lock, PR)
+                self.assertIsNone(self.store.current(PR))
+                self.assertFalse(list((self.root / "outbox").glob("*.json")))      # the old review is not delivered
+                self.assertFalse(list((self.store.pr_dir(PR) / "generations").glob(".bundle-*")))
+        # the file coming back does not bring the dropped review back
+        self.assertEqual(self.store.claim(PR)["status"], "deferred")
+        gone = Path(claim["selected"]["reconciliation"]) / "scratch/gone.txt"
+        gone.parent.mkdir()
+        gone.write_text("back")
+        self.store.recover_pr(self.lock, PR)
+        self.assertIsNone(self.store.current(PR))
+        newer = complete_claim(self.store, self.lock, run="later", inputs=dict(inputs, head="d" * 40))
+        self.assertEqual(self.store.accept(self.lock, PR, newer, self.intents())["generation"], 3)
+
+    def carried_cold(self):
+        """A second claim that carried a cold pass citing proof.txt, and that file."""
+        first = complete_claim(self.store, self.lock)
+        path = Path(first["selected"]["cold"])
+        result = read(path / "cold.json")
+        result["findings"] = [{"id": "cold:F1", "kind": "NOTE", "severity": "low", "claim": "fixture",
+                               "location": {"non_line_specific": True}, "status": "VERIFIED",
+                               "evidence": {"commands": [], "artifacts": ["proof.txt"], "configuration": "fixture"}}]
+        atomic(path / "cold.json", result)
+        return first, path / "proof.txt"
+
+    def test_a_pass_whose_evidence_is_gone_is_not_carried(self):
+        first, proof = self.carried_cold()
+        self.assertNotIn("cold", self.store.allocate(self.lock, PR, "later", "request", first["inputs"])["selected"])
+        atomic(self.store.pr_dir(PR) / "claim.json", first)
+        proof.write_text("here")
+        self.assertIn("cold", self.store.allocate(self.lock, PR, "later", "request", first["inputs"])["selected"])
+
+    def test_a_carried_pass_stays_good_once_taken(self):
+        # its evidence may already be in a finished bundle awaiting promotion
+        first, proof = self.carried_cold()
+        proof.write_text("here")
+        claim = self.store.allocate(self.lock, PR, "later", "request", first["inputs"])
+        proof.unlink()
+        self.assertTrue(self.store.carryable(claim["selected"]["cold"], "cold", claim["inputs"]))
+
+    def test_an_io_error_is_not_missing_evidence(self):
+        # it may pass, so the prepared review is kept for the next recovery
+        claim = complete_claim(self.store, self.lock)
+        self.cite(claim, "proof.txt")
+        proof = Path(claim["selected"]["reconciliation"]) / "proof.txt"
+        proof.write_text("kept")
+        self.store.save_claim(self.lock, PR, dict(claim, prepared=self.intents()))
+        real = Path.stat
+        def failing(path, *args, **kwargs):
+            if path.name == "proof.txt":
+                raise OSError(errno.EIO, "I/O error")
+            return real(path, *args, **kwargs)
+        with patch.object(Path, "stat", failing), self.assertRaises(OSError):
+            self.store.recover_pr(self.lock, PR)
+        self.assertEqual(self.store.claim(PR)["status"], "active")
+        self.store.recover_pr(self.lock, PR)
+        self.assertEqual(self.store.current(PR)["generation"], 1)
+
+    def test_one_artifact_cited_two_ways_is_kept_once(self):
+        claim = complete_claim(self.store, self.lock)
+        self.cite(claim, "proof.txt")
+        path = Path(claim["selected"]["reconciliation"])
+        final = read(path / "final.json")
+        final["outcomes"][0]["evidence"]["artifacts"].append("./proof.txt")
+        atomic(path / "final.json", final)
+        (path / "proof.txt").write_text("kept")
+        self.store.accept(self.lock, PR, claim, self.intents())
+        self.assertEqual((self.store.pr_dir(PR) / "generations/1/evidence/reconciliation/proof.txt").read_text(), "kept")
 
     def test_allocation_crash_never_reuses_a_generation(self):
         from review_fixtures import candidate

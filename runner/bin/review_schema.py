@@ -52,6 +52,9 @@ def evidence(value):
             raise ValueError("command evidence")
     if not all(isinstance(p, str) and p and not Path(p).is_absolute() and ".." not in Path(p).parts for p in value["artifacts"]):
         raise ValueError("unsafe evidence reference")
+    # the worktree is deleted when the pass ends, before the evidence is kept
+    if any(Path(p).parts[:1] == ("wt",) for p in value["artifacts"]):
+        raise ValueError("evidence in the worktree: copy it to scratch/, or cite the source by path and line")
 
 
 def finding(value, prefix):
@@ -205,7 +208,8 @@ def canned(job):
 TEXT, NONEMPTY, INT, BOOL = "string", "non-empty string", "integer", "true or false"
 SHAPES = {
     "evidence": {"commands": "list of command",
-                 "artifacts": "list of non-empty paths relative to the job directory, without ..",
+                 "artifacts": "list of non-empty paths relative to the job directory, without .. "
+                              "and not under wt/",
                  "configuration": TEXT},
     "command": {"command": TEXT, "exit": INT, "observed": TEXT},
     "location": {"file": NONEMPTY, "line": "integer, 1 or more", "side": ("old", "new"), "revision": NONEMPTY},

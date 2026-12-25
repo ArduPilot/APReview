@@ -8,6 +8,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import stat
 import sys
 import time
 
@@ -99,6 +100,25 @@ def unlink(path):
 # supervisor decides that); a reconciliation never.
 ALLOWED_RESULT = {"primary": ("complete", "incomplete"), "cold": ("complete", "incomplete"),
                   "validation": ("complete", "incomplete"), "reconciliation": ("complete",)}
+
+
+class MissingEvidence(ValueError):
+    """A result cites a file its attempt does not have."""
+
+
+def evidence_files(source, result):
+    """(cited path, resolved file) for each artifact of a result whose
+    attempt directory, resolved, is source."""
+    for relative in {str(Path(p)) for p in evidence_paths(result)}:      # ./x and x are one file
+        src = (source / relative).resolve()
+        try:
+            # not is_file(), which reads an I/O error as absence
+            kept = src.is_relative_to(source) and stat.S_ISREG(src.stat().st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            kept = False
+        if not kept:
+            raise MissingEvidence("missing or external evidence")
+        yield relative, src
 
 
 # What a review pass actually read. Two claims agreeing on these would give
@@ -260,7 +280,7 @@ class Store:
                 earlier = old.get("selected", {}).get(kind)
                 if kind == "validation" and "primary" not in carried:
                     break   # validation was made against that primary
-                if earlier and self.carryable(earlier, kind, inputs):
+                if earlier and self.carryable(earlier, kind, inputs) and self.evidence_kept(earlier, kind):
                     carried[kind] = earlier
             if carried:
                 claim["selected"] = dict(carried)
@@ -284,6 +304,15 @@ class Store:
             result = read_result(Path(path) / FILES[kind], job)
             return result["status"] in ALLOWED_RESULT[kind] and not submodules_missing(result)
         except (ValueError, OSError, KeyError):
+            return False
+
+    def evidence_kept(self, path, kind):
+        """Whether a pass still has what it cites. Asked when a claim takes
+        the pass, not later: a finished bundle has its own copy."""
+        try:
+            list(evidence_files(Path(path).resolve(), read(Path(path) / FILES[kind])))
+            return True
+        except (ValueError, OSError):
             return False
 
     def last_worked(self, pr):
@@ -540,10 +569,7 @@ class Store:
             # Copy evidence into the immutable bundle before promotion.
             for kind, result in results.items():
                 source = Path(claim["selected"][kind]).resolve()
-                for relative in set(evidence_paths(result)):
-                    src = (source / relative).resolve()
-                    if not src.is_relative_to(source) or not src.is_file():
-                        raise ValueError("missing or external evidence")
+                for relative, src in evidence_files(source, result):
                     target = temp / "evidence" / kind / relative
                     mkdir(target.parent)
                     with open(src, "rb") as inp, open(target, "xb") as out:
@@ -717,7 +743,14 @@ class Store:
             except (ValueError, OSError, KeyError):
                 pass
             else:
-                self._promote(lock, pr, claim, results)
+                try:
+                    self._promote(lock, pr, claim, results)
+                except MissingEvidence as error:
+                    # give the review up: a later claim reviews the PR again
+                    print("recovery: %s generation %s dropped: %s" % (pr, claim["generation"], error), file=sys.stderr)
+                    self.save_claim(lock, pr, dict(claim, status="deferred"))
+                    for temp in parent.glob(".bundle-*"):
+                        shutil.rmtree(temp)
         self.rebuild(lock, pr)
 
     def ticket(self):

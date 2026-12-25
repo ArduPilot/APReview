@@ -162,7 +162,8 @@ class Parity(unittest.TestCase):
 
     # list descriptions: an element they allow and ones they do not
     ELEMENTS = {"list of strings": ("x", (5, None)), "list of non-empty strings": ("x", ("", 5, None)),
-                "list of non-empty paths relative to the job directory, without ..": ("a/b", ("", 5, "/a", "a/../b"))}
+                "list of non-empty paths relative to the job directory, without .. and not under wt/":
+                    ("a/b", ("", 5, "/a", "a/../b", "wt/a"))}
 
     def check_types(self, kind, path, spec):
         for field, text in spec.items():
@@ -257,7 +258,7 @@ class Parity(unittest.TestCase):
             self.assertIn(str(limit), text)
         result, j = example("primary")
         self.assertFalse(valid(dict(result, findings=[finding("primary"), finding("primary")]), j))   # unique ids
-        for bad in ("", "/abs/x", "../x", "a/../b"):
+        for bad in ("", "/abs/x", "../x", "a/../b", "wt/x", "./wt/x"):
             broken = copy.deepcopy(result)
             broken["findings"][0]["evidence"]["artifacts"] = [bad]
             self.assertFalse(valid(broken, j), bad)
