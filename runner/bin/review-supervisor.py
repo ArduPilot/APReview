@@ -23,7 +23,9 @@ from review_delivery import Delivery
 from review_inference import prepare as prepare_inference
 
 KINDS = ("primary", "cold", "validation", "reconciliation")
-REFUSAL = "flagged for possible cybersecurity risk"
+# the second is what a login approved for Daybreak Blue gets without its hardware key
+REFUSALS = (b"flagged for possible cybersecurity risk",
+            b"approved for Daybreak Blue, but this response cannot be shown")
 
 
 def refused(path):
@@ -32,7 +34,8 @@ def refused(path):
     try:
         with open(log, "rb") as f:
             f.seek(max(0, log.stat().st_size - 65536))
-            return REFUSAL.encode() in f.read()
+            tail = f.read()
+            return any(text in tail for text in REFUSALS)
     except OSError:
         return False
 

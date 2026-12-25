@@ -18,7 +18,10 @@ def main():
     time.sleep(behavior.get("sleep", 0.03))
     if behavior.get("refuse"):
         # what codex prints when OpenAI's content filter declines the prompt
-        print('{"type":"error","message":"This content was flagged for possible cybersecurity risk."}', flush=True)
+        message = {"hardware-key": "You are approved for Daybreak Blue, but this response cannot be shown as "
+                                   "this session was not authenticated with one of your authorized hardware keys.",
+                   }.get(behavior["refuse"], "This content was flagged for possible cybersecurity risk.")
+        print('{"type":"error","message":"%s"}' % message, flush=True)
         return 1
     result = canned(job)
     if behavior.get("findings") and job["kind"] in ("primary", "cold"):

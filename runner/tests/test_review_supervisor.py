@@ -186,6 +186,14 @@ class ReviewSupervisor(unittest.TestCase):
                        key=lambda j: j["registered"])
         self.assertEqual([j.get("refused_before", False) for j in colds], [False, True])
 
+    def test_a_filtered_pass_on_a_login_without_its_hardware_key_is_retried_on_the_fallback_model(self):
+        child, directory, log = self.start("refusekey", [candidate(stub={"cold": [{"refuse": "hardware-key"}, {}]})])
+        summary = self.finish(child, directory, log)
+        self.assertEqual(summary["prs"][PR]["review"], "accepted", log.read_text())
+        colds = sorted((read(p) for p in (directory / "attempts").glob("*/job.json") if read(p)["kind"] == "cold"),
+                       key=lambda j: j["registered"])
+        self.assertEqual([j.get("refused_before", False) for j in colds], [False, True])
+
     def test_an_incomplete_pass_is_accepted_on_its_last_try(self):
         # a PR too large to cover in one pass still gets a review, gaps named
         child, directory, log = self.start("partial", [candidate(stub={"cold": {"incomplete": True}})])
