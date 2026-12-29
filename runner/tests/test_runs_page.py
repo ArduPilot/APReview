@@ -430,6 +430,71 @@ class Dashboard(unittest.TestCase):
         self.assertIn('class="bad"', sec.split("outbox: board")[0].rsplit("<tr", 1)[1])
         self.assertEqual(nums("page operations not yet in the outbox")[0], "1")
 
+    def test_a_backlog_too_large_to_read_still_builds_and_says_so(self):
+        data = os.path.join(self.home, "review", "data")
+        for d in ("outbox", "operations"):
+            os.makedirs(os.path.join(data, d))
+            for n in range(5):
+                with open(os.path.join(data, d, "e%d.json" % n), "w") as f:
+                    json.dump(dict(id="e%d" % n, pr="pr:o/r#1", kind="publish", failures=0, next_attempt=0,
+                                   created=time.time(), intents=[dict(id="x")]), f)
+        page = self.build(REVIEW_QUEUE_SECONDS="0.000001")
+        sec = self.queue_section(page)
+        total = sec.split("<td>outbox (all)</td>", 1)[1].split("</tr>", 1)[0]
+        self.assertIn('data-sort="5"', total)               # every file counted, read or not
+        self.assertIn("4 not read in time", total)
+        self.assertIn("5 not examined", sec)
+        self.assertIn('class="bad"', sec.split("<td>outbox (all)</td>")[0].rsplit("<tr", 1)[1])
+        self.assertIn("4 outbox entries were not read in time", page)
+
+    def test_slow_receipt_lookups_do_not_hold_the_page(self):
+        data = os.path.join(self.home, "review", "data")
+        for d, entry in (("outbox", dict(id="e", kind="comment", dependencies=["d%d" % n for n in range(50)])),
+                         ("operations", dict(intents=[dict(id="x")]))):
+            os.makedirs(os.path.join(data, d))
+            with open(os.path.join(data, d, "e.json"), "w") as f:
+                json.dump(dict(entry, created=time.time()), f)
+        code = ("import runpy, sys, time; sys.path.insert(0, sys.argv[1]); import review_store as r; "
+                "r.Store.receipt_of = lambda self, i, d=None: (time.sleep(0.2), dict(state='published'))[1]; "
+                "page = sys.argv[2]; sys.argv = [page, sys.argv[3]]; runpy.run_path(page)")
+        out = os.path.join(self.home, "out.html")
+        r = subprocess.run(["python3", "-c", code, BIN, PAGE, out], capture_output=True, text=True,
+                           env={"HOME": self.home, "PATH": "/usr/bin:/bin", "REVIEW_QUEUE_SECONDS": "0.5"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(out) as f:
+            sec = self.queue_section(f.read())
+        self.assertIn("1 of unknown readiness", sec)
+        self.assertIn("1 not examined", sec)
+
+    def test_a_receipt_that_cannot_be_looked_up_is_not_called_missing(self):
+        data = os.path.join(self.home, "review", "data")
+        for d, entry in (("outbox", dict(id="e", kind="comment", dependencies=["d"])),
+                         ("operations", dict(intents=[dict(id="x")]))):
+            os.makedirs(os.path.join(data, d))
+            with open(os.path.join(data, d, "e.json"), "w") as f:
+                json.dump(dict(entry, created=time.time()), f)
+        with open(os.path.join(data, "receipts.db"), "w") as f:
+            f.write("not a database, so every lookup fails " * 40)
+        sec = self.queue_section(self.build())
+        self.assertIn("1 of unknown readiness", sec)
+        self.assertIn("1 not examined", sec)
+        self.assertNotIn("fanned out by the next drain", sec)
+
+    def test_the_outbox_is_read_once_and_without_its_large_fields(self):
+        data = os.path.join(self.home, "review", "data")
+        os.makedirs(os.path.join(data, "outbox"))
+        with open(os.path.join(data, "outbox", "e.json"), "w") as f:
+            json.dump(dict(id="e", pr="pr:o/r#1", kind="comment", failures=5, state="uncertain",
+                           created=time.time(), configuration="x" * 1000), f)
+        code = ("import runpy, sys; reads = []; "
+                "sys.addaudithook(lambda name, a: reads.append(a[0]) if name == 'open' "
+                "and '/outbox/e.json' in str(a[0]) else None); sys.path.insert(0, sys.argv[1]); "
+                "page = sys.argv[2]; sys.argv = [page, sys.argv[3]]; s = runpy.run_path(page); "
+                "print(len(reads), 'configuration' in s['outbox']()[0][0][0])")
+        r = subprocess.run(["python3", "-c", code, BIN, PAGE, os.path.join(self.home, "out.html")],
+                           capture_output=True, text=True, env={"HOME": self.home, "PATH": "/usr/bin:/bin"})
+        self.assertEqual(r.stdout.splitlines()[-1:], ["1 False"], r.stderr)
+
     def test_stopped_github_writes_are_named_with_their_pr_and_entry(self):
         data = os.path.join(self.home, "review", "data")
         os.makedirs(os.path.join(data, "outbox"))

@@ -708,6 +708,37 @@ def _age(seconds):
     return '%.0fm' % m if m < 120 else ('%.0fh' % (m / 60) if m < 48 * 60 else '%.0fd' % (m / 1440))
 
 
+# How long the page may spend reading the outbox, and again on the journals:
+# publish-runs-page.sh kills a build that takes 300 s in all.
+QUEUE_SECONDS = float(os.environ.get('REVIEW_QUEUE_SECONDS') or 60)
+OUTBOX = []
+
+
+def outbox():
+    """Each outbox entry with when it was created, without the large fields,
+    and how many files there was no time to read. Read once for the page."""
+    if not OUTBOX:
+        from review_store import Store
+        deadline = time.monotonic() + QUEUE_SECONDS
+        entries, seen, unread = [], set(), 0
+        for path, e, _ in Store(DATA).outbox():
+            if seen and time.monotonic() >= deadline:
+                # this one at least, even if a drain has removed it since
+                unread = len({n for n in os.listdir(path.parent) if n.endswith('.json')} - seen) or 1
+                break
+            seen.add(path.name)
+            if isinstance(e, dict):
+                created = e.get('created')
+                try:
+                    # created is fixed; mtime moves with every retry
+                    entries.append((e, created if isinstance(created, (int, float)) and created
+                                    else path.stat().st_mtime))
+                except OSError:
+                    pass                # removed by a drain mid-read
+        OUTBOX.append((entries, unread))
+    return OUTBOX[0]
+
+
 def queue_rows():
     """Work waiting anywhere in the store: the outbox by kind, journalled
     page operations not yet fanned out, and PRs and passes inside live runs."""
@@ -715,28 +746,27 @@ def queue_rows():
     settled_states = Store.SETTLED
     t = time.time()
     rows = []
-    entries = []
-    for path in glob.glob(os.path.join(DATA, 'outbox', '*.json')):
-        try:
-            e = json.load(open(path))
-            # created is fixed; mtime moves with every retry
-            e['_mtime'] = e.get('created') or os.path.getmtime(path)
-        except Exception:
-            continue                    # removed by a drain mid-read
-        entries.append(e)
+    entries, unread = outbox()
+    deadline = time.monotonic() + QUEUE_SECONDS
+    unchecked = 0
     receipts = {}
     store = Store(DATA)
+    store.LEDGER_TIMEOUT = 2            # not a delivery's minute, for each lookup
 
-    def settled(dep):
+    def receipt(dep):
+        """The receipt's state, or None without one."""
         if dep not in receipts:
+            if time.monotonic() >= deadline:
+                raise TimeoutError
             try:
-                receipts[dep] = (store.receipt_of(dep) or {}).get('state') in settled_states
-            except Exception:
-                receipts[dep] = False
+                found = store.receipt_of(dep)
+                receipts[dep] = None if found is None else found.get('state') or ''
+            except Exception as error:      # unknown, which is not absent
+                raise TimeoutError from error
         return receipts[dep]
 
     kinds = {}
-    for e in entries:
+    for e, created in entries:
         k = kinds.setdefault(e.get('kind', '?'), dict(n=0, ready=0, waiting=0, retrying=0, failing=0, oldest=None, error=''))
         k['n'] += 1
         # failed five times or more: pages and board rows still retry, at most
@@ -747,11 +777,12 @@ def queue_rows():
         elif e.get('next_attempt', 0) > t:
             k['retrying'] += 1
             k['error'] = k['error'] or str(e.get('error') or '')
-        elif all(settled(d) for d in e.get('dependencies', [])):
-            k['ready'] += 1
         else:
-            k['waiting'] += 1
-        k['oldest'] = max(k['oldest'] or 0, t - e['_mtime'])
+            try:
+                k['ready' if all(receipt(d) in settled_states for d in e.get('dependencies', [])) else 'waiting'] += 1
+            except TimeoutError:
+                unchecked += 1
+        k['oldest'] = max(k['oldest'] or 0, t - created)
     order = ['projection', 'publish', 'comment', 'note', 'annotation', 'deprecate', 'board']
     total = dict(n=0, ready=0, waiting=0, retrying=0, failing=0, oldest=None)
     for name in sorted(kinds, key=lambda x: (order.index(x) if x in order else 99, x)):
@@ -760,22 +791,38 @@ def queue_rows():
             total[f] += k[f]
         total['oldest'] = max(total['oldest'] or 0, k['oldest'])
         rows.append(('outbox: %s' % name, k, k['error']))
-    rows.insert(0, ('outbox (all)', total, '' if entries else 'empty'))
+    total['n'] += unread
+    total['unread'] = unread
+    rows.insert(0, ('outbox (all)', total, ', '.join(
+        ['%d not read in time' % unread] * bool(unread)
+        + ['%d of unknown readiness' % unchecked] * bool(unchecked)) or ('' if entries else 'empty')))
 
+    # a drain may have receipted and removed entries since they were looked up
+    receipts = {k: v for k, v in receipts.items() if v is not None}
     ops, oldest = 0, None
-    for path in glob.glob(os.path.join(DATA, 'operations', '*.json')):
+    journals = glob.glob(os.path.join(DATA, 'operations', '*.json'))
+    unexamined = 0
+    for i, path in enumerate(journals):
+        if time.monotonic() >= deadline:
+            unexamined += len(journals) - i
+            break
         try:
             op = json.load(open(path))
             mtime = os.path.getmtime(path)
         except Exception:
             continue
-        if not all(store.has_receipt(i['id'])
-                   or os.path.exists(os.path.join(DATA, 'outbox', i['id'] + '.json'))
-                   for i in op.get('intents', [])):
+        try:
+            fanned = all(os.path.exists(os.path.join(DATA, 'outbox', i['id'] + '.json')) or receipt(i['id']) is not None
+                         for i in op.get('intents', []))
+        except TimeoutError:
+            unexamined += 1
+            continue
+        if not fanned:
             ops += 1
             oldest = max(oldest or 0, t - mtime)
     rows.append(('page operations not yet in the outbox', dict(n=ops, oldest=oldest),
-                 'fanned out by the next drain\'s recovery' if ops else ''))
+                 '%d not examined' % unexamined if unexamined
+                 else 'fanned out by the next drain\'s recovery' if ops else ''))
 
     pending = review = passes = 0
     live = [sv for sv in SUMMARIES if sv.get('liveness') == 'live' and sv.get('state') != 'complete']
@@ -809,7 +856,7 @@ def queue_rows():
     out = []
     for name, k, note in rows:
         cell = lambda f: ('<td data-sort="%d">%d</td>' % (k[f], k[f])) if f in k else '<td data-sort="-1">&mdash;</td>'
-        bad = k.get('failing') or (k.get('n') and name.startswith('outbox') and (k.get('oldest') or 0) > 3600) \
+        bad = k.get('failing') or k.get('unread') or (k.get('n') and name.startswith('outbox') and (k.get('oldest') or 0) > 3600) \
             or (name.startswith('store files') and k['n'] > 1000000) \
             or (name.startswith('drainer') and (k.get('oldest') or 0) > 600)
         out.append('<tr%s><td>%s</td>%s%s%s%s%s<td data-sort="%d">%s</td><td class="wrap"><span class="sub">%s</span></td></tr>' % (
@@ -825,12 +872,9 @@ def stopped_writes():
     from review_store import Store
     t = time.time()
     stopped, others = [], {}
-    for path in glob.glob(os.path.join(DATA, 'outbox', '*.json')):
-        try:
-            e = json.load(open(path))
-        except Exception:
-            continue
-        if not isinstance(e, dict) or not isinstance(e.get('pr'), str):
+    entries, unread = outbox()
+    for e, _ in entries:
+        if not isinstance(e.get('pr'), str):
             continue
         others[e['pr']] = others.get(e['pr'], 0) + 1
         try:
@@ -838,8 +882,10 @@ def stopped_writes():
                 stopped.append(e)
         except TypeError:
             continue                    # a malformed entry; the drain reports it
+    missing = ('<p class="sub">%d outbox entries were not read in time: stopped GitHub writes '
+               'may be missing here.</p>' % unread) if unread else ''
     if not stopped:
-        return ''
+        return missing
     rows = []
     for e in sorted(stopped, key=lambda e: e['created'] if isinstance(e.get('created'), (int, float)) else 0):
         pr = str(e.get('pr', ''))
@@ -852,7 +898,7 @@ def stopped_writes():
                         link, html.escape(str(e.get('kind'))), html.escape(str(e.get('generation'))),
                         html.escape(str(e.get('state'))), others.get(e.get('pr'), 1) - 1, _age(age),
                         html.escape(str(e.get('error') or '')[:90]), html.escape(str(e.get('id')))))
-    return ('<div class="note"><strong>GitHub writes stopped for a human.</strong> Each of these failed '
+    return missing + ('<div class="note"><strong>GitHub writes stopped for a human.</strong> Each of these failed '
             'five times and is not retried, and the PR\'s other outbox entries may be waiting on it. '
             'Fix the cause, then on the box run <code>review-retry.py --data &quot;$REVIEW_DATA&quot; '
             '&lt;entry&gt;</code>; an uncertain comment is checked against the thread before any '

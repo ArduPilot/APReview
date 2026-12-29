@@ -602,10 +602,12 @@ class Store:
     # look at the file first and then the ledger, so a receipt is always
     # found wherever it lives, and nothing infers absence from a missing file.
 
+    LEDGER_TIMEOUT = 60         # seconds to wait for another writer
+
     def ledger(self):
         import sqlite3
         if getattr(self, "_ledger", None) is None:
-            db = sqlite3.connect(str(self.root / "receipts.db"), timeout=60, check_same_thread=False)
+            db = sqlite3.connect(str(self.root / "receipts.db"), timeout=self.LEDGER_TIMEOUT, check_same_thread=False)
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=FULL")
             db.execute("CREATE TABLE IF NOT EXISTS receipt (id TEXT PRIMARY KEY, body TEXT NOT NULL, "
