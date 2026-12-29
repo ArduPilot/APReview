@@ -231,6 +231,25 @@ def run_finished(run, now):
     return now - beat > 86400
 
 
+def run_facts(record):
+    """What collection needs of a run's record, or None if it is damaged."""
+    if not isinstance(record, dict):
+        return None
+    created, configuration = record.get("created"), record.get("configuration", {})
+    clones = configuration.get("reference_clones", {}) if isinstance(configuration, dict) else None
+    if not isinstance(clones, dict) or not all(isinstance(p, str) for p in clones.values()):
+        return None
+    if created is not None and type(created) not in (int, float):
+        return None
+    facts = dict(created=created, references=sorted(set(clones.values())))
+    try:
+        digest(facts)                           # the index must be able to hold it
+        float(created or 0)
+    except (ValueError, OverflowError):
+        return None
+    return facts
+
+
 class GC:
     def __init__(self, data, apply, legacy, cache, budget=600):
         self.data, self.apply, self.legacy = Path(data), apply, legacy
@@ -241,6 +260,8 @@ class GC:
         self.deadline = time.monotonic() + budget
         self.removed = {}
         self.skipped = {}
+        self.created = {}           # when each run began, from its record
+        self.unreadable = set()     # runs whose record cannot be read: never expired or trimmed
 
     def begin(self):
         """Ages and the deletion budget count from when the fence is held,
@@ -349,6 +370,14 @@ class GC:
             return False
         return not newer_than(attempt, self.now - EVIDENCE_DAYS * 86400) and not used(attempt, processes)
 
+    def keep(self, path, value):
+        """Save what only makes the next pass quicker: failing to, on a full
+        disk above all, must not stop this one."""
+        try:
+            atomic(path, value)
+        except OSError as error:
+            self.skip(path.name, "not saved: %s" % error)
+
     def remember_references(self):
         """The reference clones whose worktree registrations GC prunes: the
         default location, every clone a run's configuration names, and every
@@ -362,10 +391,13 @@ class GC:
         # costs a rescan, and never authorises deleting a run on its own.
         index = self.data / "gc" / "run-metadata.json"
         old = load(index)
-        if not isinstance(old, dict) or not isinstance(old.get("runs"), dict) or old.get("digest") != digest(old["runs"]):
+        try:
+            sound = isinstance(old["runs"], dict) and old["digest"] == digest(old["runs"])
+        except (KeyError, TypeError, ValueError):
+            sound = False
+        if not sound:
             old = {"runs": {}}
         entries = {}
-        self.created = {}
         for run in self.data.glob("runs/*/run.json"):
             if self.spent():
                 # Preserve partial progress, but never expire a run before
@@ -374,24 +406,27 @@ class GC:
                 self.references = []
                 self.skip("orphan attempt", "time budget spent")
                 partial = dict(old["runs"], **entries)
-                atomic(index, dict(runs=partial, digest=digest(partial)))
+                self.keep(index, dict(runs=partial, digest=digest(partial)))
                 return
-            info = run.stat()
+            try:
+                info = run.stat()
+            except OSError:
+                self.unreadable.add(run.parent)
+                continue
             key = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
             item = old["runs"].get(run.parent.name)
             if not item or item.get("key") != key:
-                record = load(run)
-                if not isinstance(record, dict):
+                facts = run_facts(load(run))
+                if facts is None:
+                    # it may name a clone nothing else does
+                    self.unreadable.add(run.parent)
                     continue
-                clones = record.get("configuration", {}).get("reference_clones", {})
-                item = dict(key=key, created=record.get("created"),
-                            references=sorted({p for p in clones.values() if isinstance(p, str)})
-                            if isinstance(clones, dict) else [])
+                item = dict(key=key, **facts)
             entries[run.parent.name] = item
             self.created[run.parent] = item["created"]
             references.update(map(Path, item["references"]))
         if self.apply and entries != old["runs"]:
-            atomic(index, dict(runs=entries, digest=digest(entries)))
+            self.keep(index, dict(runs=entries, digest=digest(entries)))
         self.references = sorted(r for r in references if (r / ".git").exists())
         self.references_saved = True
         if self.apply:
@@ -458,13 +493,16 @@ class GC:
                 return
             if not run.is_dir() or run.is_symlink() or (run / "attempts").is_symlink():
                 continue
+            if run in self.unreadable:
+                self.skip("attempt evidence", "run record unreadable")
+                continue
             if not run_finished(run, self.now):
                 self.skip("attempt evidence", "run live")
                 continue
             if newest[run_kind(run)] != run and empty_run(run, self.now) and not used(run, processes):
                 self.remove("empty run", run)
                 continue
-            created = getattr(self, "created", {}).get(run)
+            created = self.created.get(run)
             if not created:
                 created = load(run / "run.json", {}).get("created") or run.stat().st_mtime
             old = self.now - created > OLD_RUN_DAYS * 86400
@@ -510,7 +548,7 @@ class GC:
         for scratch in sorted(self.data.glob("runs/*/attempts/*/scratch"),
                               key=lambda p: (str(p) < start, str(p))):
             if self.spent():
-                atomic(cursor, str(scratch))
+                self.keep(cursor, str(scratch))
                 self.skip("finished scratch", "time budget spent")
                 return
             attempt = scratch.parent

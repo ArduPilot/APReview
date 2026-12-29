@@ -188,20 +188,37 @@ class GC(unittest.TestCase):
         self.assertEqual(before["created"], OLD)
         self.gc("--apply")
         self.assertEqual(json.loads(index.read_text())["runs"]["followup-1"], before)
-        write(run, {"created": OLD + 1})
+        size = run.stat().st_size
+        write(run.with_name("new"), {"created": OLD + 1})
+        os.replace(run.with_name("new"), run)           # same size and time, another file
+        self.assertEqual(run.stat().st_size, size)
         self.gc("--apply")
-        self.assertEqual(json.loads(index.read_text())["runs"]["followup-1"]["created"], OLD + 1)
-        write(index, {"digest": "wrong", "runs": {"followup-1": None}})
-        self.gc("--apply")
-        self.assertEqual(json.loads(index.read_text())["runs"]["followup-1"]["created"], OLD + 1)
+        good = json.loads(index.read_text())
+        self.assertEqual(good["runs"]["followup-1"]["created"], OLD + 1)
+        for created in (OLD - 1, float("inf")):         # a plausible entry whose digest is not its own
+            bad = json.loads(json.dumps(good))
+            bad["runs"]["followup-1"]["created"] = created
+            write(index, bad)
+            self.gc("--apply")
+            self.assertEqual(json.loads(index.read_text()), good)
+
+    def test_an_index_that_cannot_be_saved_does_not_stop_collection(self):
+        (self.data / "gc/run-metadata.json").mkdir(parents=True)
+        report = self.gc("--apply")
+        self.assertIn("run-metadata.json", report["skipped"])
+        self.assertFalse((self.data / "runs/followup-1/attempts/free/cold-evidence").exists())
 
     def test_pruning_stops_when_the_budget_is_spent(self):
         elsewhere = self.root / "clones" / "repo"
         subprocess.run(["git", "init", "-q", str(elsewhere)], check=True)
         write(self.data / "runs" / "followup-1" / "run.json",
               {"created": OLD, "configuration": {"reference_clones": {"o/r": str(elsewhere)}}})
-        report = self.gc("--apply", "--budget", "0")
-        self.assertIn("time budget spent", report["skipped"]["orphan attempt"])
+        code = ("import runpy, sys; m = runpy.run_path(sys.argv[1]); g = m['GC'](sys.argv[2], True, False, sys.argv[2], 0); "
+                "g.references = [sys.argv[3]]; m['subprocess'].run = lambda *a, **k: print('pruned'); "
+                "g.prune_worktrees(); print(g.skipped)")
+        r = subprocess.run([sys.executable, "-c", code, str(BIN / "review-gc.py"), str(self.data), str(elsewhere)],
+                           capture_output=True, text=True, env=dict(os.environ, PYTHONPATH=str(BIN)))
+        self.assertEqual(r.stdout.strip(), "{'orphan attempt': {'time budget spent': 1}}", r.stderr)
 
     def test_a_clone_is_remembered_after_the_last_run_naming_it_expires(self):
         elsewhere = self.root / "clones" / "kept"
@@ -215,6 +232,29 @@ class GC(unittest.TestCase):
         shutil.rmtree(run)                              # the run naming it is gone
         self.gc("--apply")
         self.assertIn(str(elsewhere), json.loads((self.data / "gc" / "references.json").read_text()))
+
+    def test_a_run_whose_record_cannot_be_read_is_kept_whole(self):
+        old = time.time() - 100 * 86400
+        for name, record in (("followup-0", '{"created": 1, "configuration": {"reference_cl'), ("followup-00", "[]"),
+                             ("followup-000", {"created": old, "configuration": {"reference_clones": ["/x"]}}),
+                             ("followup-0000", {"created": old, "configuration": []}),
+                             ("followup-00000", '{"created": 1e999}'), ("followup-000000", '{"created": 1%s}' % ("0" * 320)),
+                             ("followup-0000000", {"configuration": {"reference_clones": {"o/r": chr(0xd800)}}}),
+                             ("followup-00000000", {"created": old, "configuration": None}),
+                             ("followup-readable", {"created": old})):
+            run = self.data / "runs" / name
+            write(run / "run.json", record)
+            write(run / "summary.json", {"state": "complete", "heartbeat": old})
+            write(run / "attempts" / "a" / "status.json", {"state": "terminal"})
+            write(run / "attempts" / "a" / "cold-evidence" / "x.o")
+            age_tree(run, old)
+        for _ in range(2):                              # with and without the index
+            report = self.gc("--apply")
+            self.assertEqual(report["skipped"]["attempt evidence"]["run record unreadable"], 8)
+        for name in ("followup-0", "followup-00", "followup-000", "followup-0000", "followup-00000",
+                     "followup-000000", "followup-0000000", "followup-00000000"):
+            self.assertTrue((self.data / "runs" / name / "attempts/a/cold-evidence/x.o").exists())
+        self.assertFalse((self.data / "runs" / "followup-readable").exists())
 
     def test_no_run_expires_when_the_clone_record_cannot_be_saved(self):
         run = self.data / "runs" / "followup-1"
