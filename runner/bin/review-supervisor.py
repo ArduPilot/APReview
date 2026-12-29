@@ -19,7 +19,7 @@ from review_store import Store, StubAdapter, atomic, delivery_id, digest, mkdir,
 import review_metrics
 from review_discovery import Discovery, LABELS
 from review_github import GitHub, RateLimited
-from review_delivery import Delivery
+from review_delivery import Delivery, delivery_settings
 from review_inference import prepare as prepare_inference
 
 KINDS = ("primary", "cold", "validation", "reconciliation")
@@ -307,7 +307,7 @@ class Supervisor:
                             ),
                         )
                     },
-                    "configuration": self.config["configuration"],
+                    "configuration": delivery_settings(self.config["configuration"]),
                 }
             )
             intents.append(
@@ -315,7 +315,7 @@ class Supervisor:
                     "kind": "publish",
                     "target": target,
                     "gate": "page",
-                    "configuration": self.config["configuration"],
+                    "configuration": delivery_settings(self.config["configuration"]),
                     "dependencies": [delivery_id(pr, operation, "projection", target)],
                 }
             )
@@ -329,8 +329,9 @@ class Supervisor:
             # An observation or outcome whose page, as last verified uploaded,
             # already shows exactly what it would show now is merged
             # directly, its ticket still fencing older queued observations,
-            # and journals nothing. Anything else journals a projection and
-            # publish as before.
+            # and journals nothing. So is one whose page has a publish from
+            # this run still waiting, which will show it. Anything else
+            # journals a projection and publish.
             kept = []
             # in place, so no observation can overtake another
             deadline = time.monotonic() + PAGE_WAIT
@@ -338,14 +339,26 @@ class Supervisor:
                 examined = self.examine(projection["target"], pr, projection["patches"][pr], deadline)
                 review_metrics.count("local", "projection %s %s %s" % (
                     step, page_kind(projection["target"]),
-                    "merged" if examined == "unchanged" else "journalled " + examined))
-                if examined != "unchanged":
+                    "merged" if examined in ("unchanged", "queued") else "journalled " + examined))
+                if examined not in ("unchanged", "queued"):
                     kept += [projection, publish]
             intents = kept
         if intents:
             intents.extend(self.landing_intents(pr, operation, intents, gate="page"))
             review_metrics.count("local", "intents journalled " + step, n=len(intents))
-            self.store.journal(self.run_id, self.phase_name(phase), pr, intents)
+            ident = self.store.journal(self.run_id, self.phase_name(phase), pr, intents)
+            for intent in intents:
+                if intent["kind"] == "publish":
+                    self.__dict__.setdefault("_page_publish", {})[intent["target"]] = delivery_id(
+                        pr, ident, "publish", intent["target"])
+
+    def publish_waiting(self, target):
+        """Whether the publish this run last journalled for a page is still to
+        start: it will render the page as it is then. Caller holds the page,
+        as a delivery does throughout."""
+        ident = self.__dict__.get("_page_publish", {}).get(target)
+        entry = read(self.store.root / "outbox" / (ident + ".json")) if ident else None
+        return bool(entry) and entry.get("state") == "owed" and not self.store.has_receipt(ident)
 
     def destination(self, target):
         """Where a page is published under this run's frozen configuration,
@@ -369,6 +382,7 @@ class Supervisor:
         at this destination. Recorded by delivery from the render it
         uploaded, never from intent, so a delayed or failed publish cannot
         make it match. The rows compared are exactly the rows written.
+        "queued" when it was merged for a publish of the page already waiting.
         Otherwise why it must be journalled: "changed", "busy" or "error".
         A busy page is waited for until deadline, within PAGE_WAIT's limits."""
         cold = self.__dict__.setdefault("_page_cold", {})
@@ -419,6 +433,10 @@ class Supervisor:
                     if limit is not None:
                         review_metrics.count("local", "projection merged after wait")
                     return "unchanged"
+                if self.publish_waiting(target):
+                    self.store.write_membership(lock, target, rows)
+                    review_metrics.count("local", "projection merged for a waiting publish")
+                    return "queued"
                 review_metrics.count("local", "projection journalled")
                 return "changed"
         except Exception as error:      # any doubt: journal, as before
@@ -475,11 +493,7 @@ class Supervisor:
         if changed or force or now - self.last_summary >= 30:
             self.last_summary = now
             debts, damaged = [], []
-            for p in (self.store.root / "outbox").glob("*.json"):
-                try:
-                    x = read(p)
-                except (OSError, ValueError):
-                    x = None
+            for p, x, _ in self.store.outbox():
                 if isinstance(x, dict) and isinstance(x.get("id"), str) and isinstance(x.get("pr"), str):
                     debts.append(x)
                 elif p.exists():
@@ -1259,7 +1273,7 @@ class Supervisor:
                 target=target,
                 landing=True,
                 dependencies=dependencies,
-                configuration=self.config["configuration"],
+                configuration=delivery_settings(self.config["configuration"]),
                 **({"gate": gate} if gate else {}),
             )
             for target, dependencies in destinations.items()

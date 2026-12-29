@@ -13,7 +13,7 @@ import argparse
 import time
 
 from review_lock import acquire, canonical, try_lock
-from review_store import Store, read
+from review_store import Store
 
 p = argparse.ArgumentParser()
 p.add_argument("--data", required=True)
@@ -46,10 +46,17 @@ for pr in map(canonical, a.prs):
             busy += 1
             continue
         with page_lock:
-            store._merge_membership(
+            rows = store._merge_membership(
                 page_lock, page, {pr: {"ticket": ticket, "removed": True, "unreachable": a.reason}}
             )
-            entries = [read(f) for f in (store.root / "outbox").glob("*.json")]
+            entries = [entry for _, entry, _ in store.outbox()]
+            # A standalone publish may be the only one owed for changes to
+            # other rows of the page: it goes with the last PR to leave.
+            shown = any(not row.get("removed") for row in rows.values()) or any(
+                e and e["kind"] == "projection" and e.get("gate") == "page"
+                and e["pr"] != pr and canonical(e["target"]) == page
+                for e in entries
+            )
             entries += [
                 dict(intent, pr=pr, generation=bundle["generation"])
                 for bundle in store.chain(pr)
@@ -57,13 +64,16 @@ for pr in map(canonical, a.prs):
             ]
             done = set()
             for entry in entries:
+                shared = entry and entry["kind"] == "publish" and entry.get("gate") == "page"
                 if (
                     not entry
-                    or entry["pr"] != pr
+                    or (shown if shared and not entry.get("landing") else entry["pr"] != pr)
                     or entry["kind"] not in ("publish", "projection", "annotation")
                     or canonical(entry["target"]) != page
                     or entry["id"] in done
                     or store.has_receipt(entry["id"])
+                    # another PR still to join the page
+                    or (entry["pr"] != pr and not store.settled(entry))
                 ):
                     continue
                 store.receipt(
@@ -71,6 +81,6 @@ for pr in map(canonical, a.prs):
                     last_error=entry.get("error"),
                 )
                 done.add(entry["id"])
-                print(pr, entry["kind"], entry["generation"], "superseded")
+                print(entry["pr"], entry["kind"], entry["generation"], "superseded")
     print(pr, "removed from", page)
 raise SystemExit(1 if busy else 0)

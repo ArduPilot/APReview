@@ -1,7 +1,7 @@
 """Promotion is the commit point; indices can always be rebuilt from its chain."""
 import hashlib
 import copy
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import fcntl
 import json
 import os
@@ -88,12 +88,14 @@ def read(path, default=None):
         return default
 
 
-def unlink(path):
+def unlink(path, sync=True):
+    """sync=False where a crash bringing the file back does no harm."""
     try:
         Path(path).unlink()
     except FileNotFoundError:
         return
-    fsync_dir(Path(path).parent)
+    if sync:
+        fsync_dir(Path(path).parent)
 
 
 # A review pass may be accepted incomplete, gaps named, on its last try (the
@@ -685,6 +687,8 @@ class Store:
         except sqlite3.Error as error:
             raise OSError("receipt ledger: %s" % error) from error
         for _, _, path, _ in batch:
+            if path is None:
+                continue
             try:
                 os.unlink(path)
             except OSError:
@@ -697,13 +701,36 @@ class Store:
     # ledger grow with every page.
     PAGE_COPY = ("sections", "views", "consumed", "anchors")
 
-    def receipt(self, entry, state, **details):
+    def receipt_record(self, entry, state, **details):
         details = {k: v for k, v in details.items() if k not in self.PAGE_COPY}
-        record = {"id": entry["id"], "pr": entry["pr"], "generation": entry["generation"],
-                  "kind": entry["kind"], "target": entry["target"], "state": state, **details}
-        atomic(self.root / "receipts" / (entry["id"] + ".json"), record, self.crash, "receipt")
-        unlink(self.root / "outbox" / (entry["id"] + ".json"))
+        return {"id": entry["id"], "pr": entry["pr"], "generation": entry["generation"],
+                "kind": entry["kind"], "target": entry["target"], "state": state, **details}
+
+    def receipt(self, entry, state, **details):
+        atomic(self.root / "receipts" / (entry["id"] + ".json"), self.receipt_record(entry, state, **details),
+               self.crash, "receipt")
+        self.forget(entry)
+
+    def forget(self, entry):
+        # an entry a crash brings back has its receipt, and is dropped again
+        unlink(self.root / "outbox" / (entry["id"] + ".json"), sync=False)
         self.crash("outbox_removed")
+
+    def receipts(self, records):
+        """Receipt many entries with one durable write, straight to the ledger:
+        a file each is several flushes each, and where a flush takes a fifth
+        of a second a busy hour's page updates could not be receipted in an
+        hour. All are receipted, or none."""
+        import sqlite3
+        try:
+            db = self.ledger()
+        except sqlite3.Error as error:
+            raise OSError("receipt ledger: %s" % error) from error
+        now = time.time()
+        self._commit_receipts(db, [(r["id"], encoded(r).decode(), None, now) for r in records])
+        self.crash("receipts_committed")
+        for record in records:
+            self.forget(record)
 
     def rebuild(self, lock, pr):
         self.gate(lock, pr)
@@ -716,7 +743,7 @@ class Store:
         ident = intent["id"]
         path = self.root / "outbox" / (ident + ".json")
         if self.has_receipt(ident):
-            unlink(path)
+            unlink(path, sync=False)
             return
         # created never changes: the age of an obligation, unlike the file's
         # mtime, which every retry rewrites
@@ -763,6 +790,42 @@ class Store:
             atomic(path, value)
             return value
 
+    # What only a delivery itself reads, from the entry's own file: left out of
+    # the entries held in memory, where a large outbox of them took gigabytes.
+    HEAVY = ("configuration", "payload", "patches")
+
+    def outbox(self):
+        """(path, entry without its HEAVY fields, error) for each outbox file.
+        A file is read again only when it has changed since this process last
+        read it. An entry is shared with later calls: never modify one."""
+        cache = self.__dict__.setdefault("_outbox", {})
+        seen = set()
+        with os.scandir(self.root / "outbox") as files:
+            for item in files:
+                if not item.name.endswith(".json"):
+                    continue
+                path = Path(item.path)
+                try:
+                    # before the read: a file replaced in between looks changed next time
+                    now = item.stat()
+                    key = (now.st_ino, now.st_size, now.st_mtime_ns)
+                    known = cache.get(item.name)
+                    if known is None or known[0] != key:
+                        entry = read(path)
+                        if isinstance(entry, dict):
+                            entry = {k: v for k, v in entry.items() if k not in self.HEAVY}
+                        known = cache[item.name] = (key, entry)
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError) as error:
+                    cache.pop(item.name, None)
+                    yield path, None, error
+                    continue
+                seen.add(item.name)
+                yield path, known[1], None
+        for name in cache.keys() - seen:
+            del cache[name]
+
     def merge_membership(self, page, patches, deadline=None):
         lock = acquire(self.locks, page, deadline or time.monotonic() + 5)
         if lock is None:
@@ -770,13 +833,14 @@ class Store:
         with lock:
             return self._merge_membership(lock, page, patches)
 
-    def _merge_membership(self, lock, page, patches, write=True):
-        """Merge patches into a page's membership. With write false, return
-        what the rows would become and change nothing."""
+    def _merge_membership(self, lock, page, patches, write=True, rows=None):
+        """Merge patches into a page's membership, or into rows already worked
+        out from it under this lock. With write false, return what the rows
+        would become and change nothing."""
         if lock.closed or lock.region != region(page):
             raise RuntimeError("membership page ownership required")
         path = self.root / "membership" / (digest(canonical(page)) + ".json")
-        rows = read(path, {})
+        rows = read(path, {}) if rows is None else dict(rows)
         for pr, patch in patches.items():
             old = rows.get(pr, {"ticket": -1, "removed": True})
             row = dict(old)
@@ -905,7 +969,7 @@ class Store:
                 return
             if all(self.has_receipt(i["id"]) for i in operation["intents"]):
                 # finished: its receipts are the record; keep the walk short
-                unlink(path)
+                unlink(path, sync=False)
                 return
             for intent in operation["intents"]:
                 if time.monotonic() >= deadline:
@@ -978,6 +1042,8 @@ class Store:
 
     @classmethod
     def given_up(cls, entry):
+        if entry.get("kind") == "projection" and entry.get("gate") == "page":
+            return False                # local, and its page's publish waits on it
         return entry.get("failures", 0) >= 5 and entry.get("kind") not in cls.RETRY_WITHOUT_END
 
     def delivery_snapshot(self, limit=100):
@@ -988,15 +1054,19 @@ class Store:
         # pages whose membership merge failed unexpectedly: their other
         # publishes would go out without that PR, so they wait with it
         self.held_pages = set()
-        for p in (self.root / "outbox").glob("*.json"):
-            try:
-                x = read(p)
-            except (OSError, ValueError) as error:
+        for p, x, error in self.outbox():
+            if error:
                 print("drain: unreadable outbox entry %s: %s" % (p.name, error), file=sys.stderr)
                 continue
             if x is None:
                 continue
             if isinstance(x, dict) and x.get("kind") == "projection" and x.get("quarantined"):
+                try:
+                    if x.get("id") == p.stem and self.has_receipt(p.stem):
+                        unlink(p, sync=False)       # settled; a crash brought its file back
+                        continue
+                except OSError:
+                    pass
                 self.held_pages.add(self.page_of(x))
             gate = x.get("gate", "pr") if isinstance(x, dict) else None
             if not (isinstance(x, dict) and x.get("id") == p.stem and isinstance(x.get("kind"), str)
@@ -1048,13 +1118,42 @@ class Store:
         # Entries whose dependencies are already settled come first, then those
         # ready only through a queued dependency: a batch cut at the limit
         # never holds dependents while what they wait on is left outside.
-        chosen = [x for x in snapshot if ready(x)]
-        def waits(x):
+        # Among the settled, a review's own deliveries go before standalone
+        # page updates, and of those one per page and kind goes before the
+        # rest, which it usually settles with it: however many page updates
+        # are owed, no comment and no other page waits behind them. The two
+        # alternate, so neither fills a batch with entries it cannot settle.
+        first, places = set(), {}
+        def rank(x):
             try:
-                return any(d not in receipted for d in x.get("dependencies", []))
+                waits = any(d not in receipted for d in x.get("dependencies", []))
             except Exception:
-                return True
-        chosen.sort(key=waits)
+                waits = True
+            repeat = False
+            page = x.get("gate", "pr") == "page"
+            if page:
+                key = (self.page_of(x), x["kind"], waits)
+                repeat = key in first
+                first.add(key)
+            group = 2 * repeat + waits
+            place = places[group, page] = places.get((group, page), 0) + 1
+            return group, place, page
+        # a comment behind one of its PR's still in flight is not ready: a
+        # hundred of them, chosen first every pass, would stop every delivery
+        flying = {}
+        for x in snapshot:
+            if (x["kind"] in ("comment", "note") and x.get("gate", "pr") == "pr" and x.get("state") in ("sending", "uncertain")
+                    and isinstance(x.get("generation"), int)):
+                flying[x["pr"]] = min(x["generation"], flying.get(x["pr"], x["generation"]))
+        def behind(x):
+            return (x["kind"] in ("comment", "note") and x.get("gate", "pr") == "pr" and x["pr"] in flying
+                    and isinstance(x.get("generation"), int) and x["generation"] > flying[x["pr"]])
+        # nor is what drain() will pass over while its page waits for a repair
+        def on_held_page(x):
+            return (x.get("gate") == "page" and x["kind"] != "projection"
+                    and self.page_of(x) in self.held_pages)
+        chosen = [x for x in snapshot if ready(x) and not behind(x) and not on_held_page(x)]
+        chosen.sort(key=rank)
         return chosen[:limit]
 
     SETTLED = ("published", "posted", "not_applicable", "synced", "held", "superseded")
@@ -1086,18 +1185,13 @@ class Store:
         """The other owed whole publishes of entry's page to the same place
         whose dependencies have settled, as far as the scan gets by
         deadline. Caller holds the page region."""
-        target = canonical(entry["target"])
         batch = []
-        for path in (self.root / "outbox").glob("*.json"):
-            if deadline and time.monotonic() >= deadline:
-                break
+        for path, other in self.page_entries(entry, "publish", deadline):
             try:
-                other = read(path)
-                # a receipt removes the outbox file its id names
-                if (not isinstance(other, dict) or other.get("id") != path.stem
-                        or other.get("id") == entry["id"] or other.get("kind") != "publish"
-                        or other.get("gate") != "page" or canonical(other["target"]) != target
-                        or other.get("retained") or not self.same_destination(adapter, entry, other)):
+                if other.get("retained"):
+                    continue
+                whole = read(path)
+                if not isinstance(whole, dict) or not self.same_destination(adapter, entry, whole):
                     continue
                 if self.has_receipt(other["id"]):
                     unlink(path)
@@ -1109,20 +1203,89 @@ class Store:
                 continue                # another entry's trouble is not this one's
         return batch
 
-    def settle_batch(self, batch, result, adapter, deadline, lock, metric=None):
-        """Settle a batch a render made after its freezing proved shown. A
-        failure leaves the rest owed; it is not the settled entry's."""
-        for other in batch:
+    def page_entries(self, entry, kind, deadline=None):
+        """(path, entry as outbox() gives it) for the other standalone entries
+        of this kind for entry's page, as far as the scan gets by deadline.
+        Caller holds the page region."""
+        target = canonical(entry["target"])
+        for path, other, _ in self.outbox():
             if deadline and time.monotonic() >= deadline:
                 return
+            # a receipt removes the outbox file its id names
+            if (isinstance(other, dict) and other.get("id") == path.stem and other["id"] != entry["id"]
+                    and other.get("kind") == kind and other.get("gate") == "page"
+                    and self.page_of(other) == target):
+                yield path, other
+
+    # the most entries settled by one write
+    FOLD = 500
+
+    def fold_projections(self, lock, entry):
+        """Merge a standalone projection, and the page's oldest others that are
+        ready, with one write of its membership. In the order observed: a
+        row's outcome survives a later rediscovery only if merged before it.
+        Returns the entries merged. Caller holds the page."""
+        page, waiting = self.page_of(entry), [(None, entry)]
+        for path, other in self.page_entries(entry, "projection", time.monotonic() + self.BATCH_SECONDS):
+            if isinstance(other.get("next_attempt", 0), (int, float)) and other.get("next_attempt", 0) <= time.time():
+                waiting.append((path, other))
+        # the oldest, even if that leaves entry itself for a later fold
+        waiting.sort(key=lambda x: (x[1].get("created", 0), x[1]["id"]))
+        found, stop = [], time.monotonic() + self.BATCH_SECONDS
+        for path, other in waiting[:self.FOLD]:
+            if found and time.monotonic() >= stop:
+                break
+            if other is entry:
+                found.append(entry)
+                continue
             try:
-                self.settle_from(other, result, lock, self.destination(adapter, other))
+                if self.has_receipt(other["id"]) or not self.settled(other):
+                    continue
+                whole = read(path)
+            except (OSError, ValueError):
+                self.held_pages.add(page)       # no publish goes out without it
+                continue
             except Exception:
-                # it is retried in its own turn
+                continue                        # malformed: never selected either
+            if isinstance(whole, dict):
+                found.append(dict(other, patches=whole.get("patches")))
+        found = found or [entry]
+        def observed(x):
+            try:
+                return min(patch.get("ticket", -1) for patch in x["patches"].values())
+            except Exception:
+                return -1
+        rows, folded = None, []
+        for other in sorted(found, key=observed):
+            try:
+                rows = self._merge_membership(lock, entry["target"], other["patches"], write=False, rows=rows)
+            except Exception as error:
+                self.quarantine(other, error, lock)
+                self.held_pages.add(page)
+            else:
+                folded.append(other)
+        if folded:
+            self.write_membership(lock, entry["target"], rows)
+        return folded
+
+    def settle_batch(self, batch, result, adapter, deadline, lock, metric=None):
+        """Settle a batch a render made after its freezing proved shown. A
+        failure leaves the rest owed; it is not the settled entry's. The
+        settled entry has recorded the upload on the page's rows already."""
+        rows = read(self.root / "membership" / (digest(canonical(batch[0]["target"])) + ".json"), {}) if batch else {}
+        for start in range(0, len(batch), self.FOLD):
+            if deadline and time.monotonic() >= deadline:
+                return
+            part = batch[start:start + self.FOLD]
+            try:
+                self.receipts([self.receipt_record(other, **dict(result, state=self.settled_state(other, rows)))
+                               for other in part])
+            except Exception:
+                # they are retried in their own turn
                 review_metrics.count("local", "batch settle failed")
                 return
             if metric:
-                review_metrics.count("local", metric)
+                review_metrics.count("local", metric, n=len(part))
 
     @staticmethod
     def destination(adapter, entry):
@@ -1136,14 +1299,18 @@ class Store:
         where = getattr(adapter, "destination_of", None)
         return where is None or where(entry) == where(other)
 
+    @staticmethod
+    def settled_state(entry, rows):
+        removed = (isinstance(entry["generation"], int) and not entry.get("retained")
+                   and rows.get(entry["pr"], {}).get("removed"))
+        return "superseded" if removed else "published"
+
     def settle_from(self, entry, result, lock=None, destination=None):
         """Receipt entry from another upload of its page, with its own state:
         superseded when its PR has left the page, as delivery decides it."""
         rows = read(self.root / "membership" / (digest(canonical(entry["target"])) + ".json"), {})
-        removed = (isinstance(entry["generation"], int) and not entry.get("retained")
-                   and rows.get(entry["pr"], {}).get("removed"))
         self.record_published(lock, entry["target"], result, destination)
-        self.receipt(entry, **dict(result, state="superseded" if removed else "published"))
+        self.receipt(entry, **dict(result, state=self.settled_state(entry, rows)))
 
     def settled(self, entry):
         for dep in entry.get("dependencies", []):
@@ -1201,13 +1368,15 @@ class Store:
     BATCH_SECONDS = 5
 
     def drain(self, adapter, limit=100, seconds=60, snapshot=None):
-        deadline = time.monotonic() + seconds
         if snapshot is None:
             snapshot = self.delivery_snapshot(limit)
         else:
             self.delivery_snapshot(0)           # for the held pages
             snapshot = snapshot[:limit]
-        held = set(self.held_pages)
+        # Counted from here: reading a large outbox once took longer than the
+        # whole pass, so nothing was ever delivered and it only grew.
+        deadline = time.monotonic() + seconds
+        held = self.held_pages          # a fold that quarantines adds to it
         budget = deadline
         for selected in snapshot:
             if time.monotonic() >= budget:
@@ -1223,15 +1392,7 @@ class Store:
                 self.quarantine(selected, error)
                 if selected.get("kind") == "projection":
                     held.add(self.page_of(selected))
-        owed = []
-        for p in sorted((self.root / "outbox").glob("*.json")):
-            try:
-                x = read(p)
-            except (OSError, ValueError):
-                continue
-            if isinstance(x, dict):
-                owed.append(x)
-        return owed
+        return [x for _, x, _ in sorted(self.outbox(), key=lambda item: item[0].name) if isinstance(x, dict)]
 
     @staticmethod
     def page_of(entry):
@@ -1240,10 +1401,11 @@ class Store:
         except Exception:
             return None
 
-    def quarantine(self, selected, error):
+    def quarantine(self, selected, error, held=None):
         """Record an unexpected failure on the one entry it struck, keeping
         its state (an uncertain comment stays uncertain), and back it off; an
-        entry that cannot even be read is reported and left as it is."""
+        entry that cannot even be read is reported and left as it is. held is
+        the entry's lock when the caller has it."""
         import traceback
         ident = selected.get("id") if isinstance(selected, dict) else None
         print("drain: entry %s failed: %s" % (ident, "".join(
@@ -1254,7 +1416,7 @@ class Store:
         path = self.root / "outbox" / (str(ident) + ".json")
         try:
             gate = selected.get("gate", "pr")
-            lock = try_lock(self.locks, selected["target"] if gate == "page" else selected["pr"])
+            lock = nullcontext() if held else try_lock(self.locks, selected["target"] if gate == "page" else selected["pr"])
         except Exception:
             lock = None
         if lock is None:
@@ -1305,11 +1467,7 @@ class Store:
                 # an earlier comment still in flight goes first; an entry that
                 # might be one but cannot be read or ordered holds this comment
                 # (only this one: the drain carries on)
-                for p in (self.root / "outbox").glob("*.json"):
-                    try:
-                        x = read(p)
-                    except (OSError, ValueError):
-                        return
+                for _, x, _ in self.outbox():
                     if not (isinstance(x, dict) and isinstance(x.get("pr"), str)
                             and isinstance(x.get("kind"), str) and isinstance(x.get("state"), str)):
                         return
@@ -1330,6 +1488,13 @@ class Store:
                 credentials.close()     # a lease must never outlive this entry
                 raise
             try:
+                if entry["kind"] == "projection" and gate == "page":
+                    merged = self.fold_projections(lock, entry)
+                    if len(merged) == 1:
+                        self.receipt(merged[0], "published")
+                    elif merged:
+                        self.receipts([self.receipt_record(x, "published") for x in merged])
+                    return
                 if entry["kind"] == "projection":
                     self._merge_membership(side_locks[region(entry["target"])], entry["target"], entry["patches"])
                     result = {"state": "published"}

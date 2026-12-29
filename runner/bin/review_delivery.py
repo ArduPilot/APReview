@@ -73,6 +73,19 @@ def run_external(*args, **kwargs):
         raise TimeoutError("external delivery deadline") from error
 
 
+# The run settings a delivery depends on: all that a queued page update carries.
+SETTINGS = ("endpoints", "comment_accounts", "project_id", "frozen_inputs", "github_recordings",
+            "github_mode", "github_accounts", "github_writes")
+
+
+def delivery_settings(config):
+    if not config:
+        return {}
+    # endpoints always: without its own, a delivery is refused, never sent
+    # where the process draining it publishes
+    return dict({"endpoints": {}}, **{k: config[k] for k in SETTINGS if k in config})
+
+
 class Publication:
     def __init__(self, store, config):
         self.store, self.config = store, config
@@ -568,7 +581,7 @@ class Delivery:
         if config is None and isinstance(entry["generation"], int):
             bundle = bundle_at(self.store, entry["pr"], entry["generation"])
             config = bundle["inputs"].get("configuration") if bundle else None
-        if not config or config == self.config:
+        if not config or delivery_settings(config) == delivery_settings(self.config):
             return self
         from review_github import GitHub
 

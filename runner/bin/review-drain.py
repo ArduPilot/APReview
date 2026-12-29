@@ -41,12 +41,14 @@ g = GitHub(
 # Settled, not a shrinking outbox: a running controller adds entries faster
 # than one pass removes them, and that stopped the drain after one pass.
 adapter = Delivery(s, g, c)
+for _ in s.outbox():        # read before the clock starts, however many there are
+    pass
 deadline = time.monotonic() + BUDGET
 while True:
     if time.monotonic() < deadline - 30:
         # a journal fans out only where its page was free; the rest wait for
         # recovery, which one slice per cron slot reached hours late
-        s.recover_slice()
+        s.recover_slice(limit=1000)         # its seconds are the bound
     before = {p.name for p in (s.root / "outbox").glob("*.json")}
     debts = s.drain(adapter, seconds=min(60, max(0, deadline - time.monotonic())))
     if not debts or time.monotonic() >= deadline:
