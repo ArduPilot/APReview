@@ -180,6 +180,21 @@ class GC(unittest.TestCase):
         listed = subprocess.run(["git", "-C", str(elsewhere), "worktree", "list"], capture_output=True, text=True).stdout
         self.assertNotIn("orphan2", listed)
 
+    def test_run_index_invalidates_on_replacement_and_corruption(self):
+        run = self.data / "runs/followup-1/run.json"
+        index = self.data / "gc/run-metadata.json"
+        self.gc("--apply")
+        before = json.loads(index.read_text())["runs"]["followup-1"]
+        self.assertEqual(before["created"], OLD)
+        self.gc("--apply")
+        self.assertEqual(json.loads(index.read_text())["runs"]["followup-1"], before)
+        write(run, {"created": OLD + 1})
+        self.gc("--apply")
+        self.assertEqual(json.loads(index.read_text())["runs"]["followup-1"]["created"], OLD + 1)
+        write(index, {"digest": "wrong", "runs": {"followup-1": None}})
+        self.gc("--apply")
+        self.assertEqual(json.loads(index.read_text())["runs"]["followup-1"]["created"], OLD + 1)
+
     def test_pruning_stops_when_the_budget_is_spent(self):
         elsewhere = self.root / "clones" / "repo"
         subprocess.run(["git", "init", "-q", str(elsewhere)], check=True)

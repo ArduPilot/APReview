@@ -32,6 +32,7 @@ from review_guardian import alive, scratch_waste  # noqa: E402
 from review_lock import boot_id  # noqa: E402
 from review_lock import acquire, canonical, region, try_lock  # noqa: E402
 from review_schema import FILES  # noqa: E402
+from review_store import atomic, digest  # noqa: E402
 
 # what the store and its runtime own at its top level
 OWNED = {
@@ -40,7 +41,7 @@ OWNED = {
     "drain-recovery.json", "recovery.json", "runs.html", "tmp", "scratch",
     "held", "handoff", "legacy-facts.json", "quota.json", "stub-deliveries",
     "drain.lock", "drain-last.json", "http-cache", "receipts.db", "receipts.db-wal", "receipts.db-shm",
-    "recovered.json", "followup-coverage.json",
+    "recovered.json", "followup-coverage.json", "page-queue.db", "page-queue.db-journal",
     # review-shadow.py prunes its own
     "shadow",
 }
@@ -356,9 +357,41 @@ class GC:
         known = self.data / "gc" / "references.json"
         references = {Path(p) for p in (load(known, []) or []) if isinstance(p, str)}
         references |= set(self.data.glob("references/*"))
+        # Index only the two fields GC needs. A run record is atomically
+        # replaced, including on phase changes. A missing or damaged index
+        # costs a rescan, and never authorises deleting a run on its own.
+        index = self.data / "gc" / "run-metadata.json"
+        old = load(index)
+        if not isinstance(old, dict) or not isinstance(old.get("runs"), dict) or old.get("digest") != digest(old["runs"]):
+            old = {"runs": {}}
+        entries = {}
+        self.created = {}
         for run in self.data.glob("runs/*/run.json"):
-            clones = (load(run, {}) or {}).get("configuration", {}).get("reference_clones", {})
-            references |= {Path(p) for p in clones.values() if isinstance(p, str)} if isinstance(clones, dict) else set()
+            if self.spent():
+                # Preserve partial progress, but never expire a run before
+                # its reference clones have been recorded.
+                self.references_saved = False
+                self.references = []
+                self.skip("orphan attempt", "time budget spent")
+                partial = dict(old["runs"], **entries)
+                atomic(index, dict(runs=partial, digest=digest(partial)))
+                return
+            info = run.stat()
+            key = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+            item = old["runs"].get(run.parent.name)
+            if not item or item.get("key") != key:
+                record = load(run)
+                if not isinstance(record, dict):
+                    continue
+                clones = record.get("configuration", {}).get("reference_clones", {})
+                item = dict(key=key, created=record.get("created"),
+                            references=sorted({p for p in clones.values() if isinstance(p, str)})
+                            if isinstance(clones, dict) else [])
+            entries[run.parent.name] = item
+            self.created[run.parent] = item["created"]
+            references.update(map(Path, item["references"]))
+        if self.apply and entries != old["runs"]:
+            atomic(index, dict(runs=entries, digest=digest(entries)))
         self.references = sorted(r for r in references if (r / ".git").exists())
         self.references_saved = True
         if self.apply:
@@ -431,7 +464,9 @@ class GC:
             if newest[run_kind(run)] != run and empty_run(run, self.now) and not used(run, processes):
                 self.remove("empty run", run)
                 continue
-            created = load(run / "run.json", {}).get("created") or run.stat().st_mtime
+            created = getattr(self, "created", {}).get(run)
+            if not created:
+                created = load(run / "run.json", {}).get("created") or run.stat().st_mtime
             old = self.now - created > OLD_RUN_DAYS * 86400
             attempts = [a for a in sorted(run.glob("attempts/*")) if a.is_dir() and not a.is_symlink()]
             if self.now - created > GONE_RUN_DAYS * 86400 and not used(run, processes) \
@@ -466,8 +501,16 @@ class GC:
             return
         # permit owners name attempts too, not only the PR's region
         owned = pins_in(self.data, list((self.data / "owners").glob("*.json")))
-        for scratch in sorted(self.data.glob("runs/*/attempts/*/scratch")):
+        # Rotate after a budget expiry. Rechecking the oldest attempts
+        # first on every pass can leave newer build trees untouched forever.
+        cursor = self.data / "gc" / "scratch-next.json"
+        start = load(cursor, "")
+        if not isinstance(start, str):
+            start = ""
+        for scratch in sorted(self.data.glob("runs/*/attempts/*/scratch"),
+                              key=lambda p: (str(p) < start, str(p))):
             if self.spent():
+                atomic(cursor, str(scratch))
                 self.skip("finished scratch", "time budget spent")
                 return
             attempt = scratch.parent
