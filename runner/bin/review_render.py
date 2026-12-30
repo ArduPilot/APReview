@@ -120,6 +120,23 @@ def bundle_at(store, pr, generation):
     return next((b for b in store.chain(pr) if b["generation"] == generation), None)
 
 
+PART = 1            # what part() keeps; raise it when that changes
+
+
+def part(bundle):
+    """What a page that lists PRs shows of a review: a few KB of a record
+    that holds all it was made from."""
+    inputs, final = bundle["inputs"], bundle["results"]["reconciliation"]
+    kept = {k: inputs[k] for k in ("manifest_key", "number", "repository", "head", "title", "author", "ci") if k in inputs}
+    if "configuration" in inputs:
+        kept["configuration"] = {"date": inputs["configuration"].get("date", "")}
+    return dict(pr=bundle["pr"], generation=bundle["generation"], inputs=kept,
+                results={"reconciliation": {k: v for k, v in final.items()
+                                           if k in ("verdict", "summary", "outcomes", "section_md")}},
+                intents=[dict(id=i["id"], kind=i["kind"]) for i in bundle["intents"] if i["kind"] in ("comment", "note")],
+                reconciliation_snapshot={"head": bundle.get("reconciliation_snapshot", {}).get("head")})
+
+
 def balanced(inner):
     """Legacy sections sometimes miss a </div> or carry a spare one; the
     section boundary must not depend on the author's markup."""
@@ -418,14 +435,11 @@ class Renderer:
             for pr, row in sorted(rows.items()):
                 if row.get("removed"):
                     continue
-                bundle = (
-                    bundle_at(self.store, pr, row["generation"]) if row.get("generation") is not None else None
-                )
+                bundle, shown_receipts[pr] = self.store.pages.review(pr, row.get("generation"))
                 if bundle:
                     bundles.append(bundle)
-                claim = self.store.claim(pr)
+                claim = self.store.pages.claim(pr)
                 progress = progress_note(row, bundle, claim, over(target))
-                shown_receipts[pr] = comment_receipts(self.store, bundle)
                 self.views[pr] = digest(row_view(row, bundle, claim, shown_receipts[pr], recorded, over(target)))
                 annotation = ""
                 ci = row_ci(row, bundle)

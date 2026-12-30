@@ -114,14 +114,9 @@ class Facts:
         self.recorded = read(store.root / "legacy-facts.json", {})
 
     def load(self, generation):
-        from review_render import comment_receipts
-        from review_store import read
         if generation not in self.shown:
-            bundle = None
-            if generation is not None:
-                # immutable, and checked against its digest when rendered
-                bundle = read(self.store.pr_dir(self.pr) / "generations" / str(generation) / "bundle.json")
-            self.shown[generation] = bundle, comment_receipts(self.store, bundle)
+            # checked against its digest when rendered
+            self.shown[generation] = self.store.pages.review(self.pr, generation, check=False)
         return self.shown[generation]
 
     def view(self, page, row):
@@ -164,6 +159,11 @@ class Pages:
             db.execute("""CREATE TABLE IF NOT EXISTS listing(
                 page TEXT, pr TEXT, row TEXT NOT NULL, view TEXT NOT NULL, PRIMARY KEY(page, pr)) WITHOUT ROWID""")
             db.execute("CREATE INDEX IF NOT EXISTS listing_pr ON listing(pr)")
+            # copies, to render from; each can be made again
+            db.execute("""CREATE TABLE IF NOT EXISTS review(
+                pr TEXT, generation INTEGER, version INTEGER NOT NULL, part TEXT NOT NULL, receipts TEXT,
+                PRIMARY KEY(pr, generation)) WITHOUT ROWID""")
+            db.execute("CREATE TABLE IF NOT EXISTS claim(pr TEXT PRIMARY KEY, stamp TEXT NOT NULL, claim TEXT NOT NULL) WITHOUT ROWID")
             if not self.made.exists():
                 atomic(self.made, {"at": time.time()})
             self.connection = db
@@ -206,6 +206,66 @@ class Pages:
             finally:
                 for f in facts:
                     f.sealed = False
+
+    def review(self, pr, generation, check=True):
+        """What a page shows of an accepted review, and its comments' receipts.
+        A review never changes, so it is read and checked against its digest,
+        with all its evidence, only for the first page to show it."""
+        from review_render import PART, bundle_at, comment_receipts, part
+        from review_store import read
+        if generation is None:
+            return None, []
+        kept = None
+        if check or self.path.exists():         # the import reads reviews before there is one
+            with self.reading() as db:
+                kept = db.execute("SELECT part, receipts FROM review WHERE pr = ? AND generation = ? AND version = ?",
+                                  (pr, generation, PART)).fetchone()
+        if kept and kept["receipts"] is not None:
+            return json.loads(kept["part"]), json.loads(kept["receipts"])
+        if kept:
+            bundle = json.loads(kept["part"])
+        elif check:
+            self.store.recheck(pr, generation)      # the copy outlives this process's earlier look
+            bundle = bundle_at(self.store, pr, generation)
+        else:
+            bundle = read(self.store.pr_dir(pr) / "generations" / str(generation) / "bundle.json")
+        receipts = comment_receipts(self.store, bundle)
+        settled = all(receipts)         # nor does a receipt change, once there is one
+        receipts = [{k: r.get(k) for k in ("url", "manual_command")} for r in receipts]
+        # an imported review is small, and may be imported again
+        if bundle and not bundle.get("legacy") and (settled if kept else check):
+            bundle = part(bundle)
+            self.keep("INSERT OR REPLACE INTO review VALUES(?, ?, ?, ?, ?)",
+                      (pr, generation, PART, json.dumps(bundle), json.dumps(receipts) if settled else None))
+        return bundle, receipts
+
+    def claim(self, pr):
+        """The generation and status of a PR's claim, read again only if the
+        file, which is always replaced whole, is another."""
+        path = self.store.pr_dir(pr) / "claim.json"
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return None
+        stamp = "%d %d %d" % (info.st_ino, info.st_size, info.st_mtime_ns)
+        with self.reading() as db:
+            kept = db.execute("SELECT claim FROM claim WHERE pr = ? AND stamp = ?", (pr, stamp)).fetchone()
+        if kept:
+            return json.loads(kept["claim"])
+        claim = self.store.claim(pr)
+        if claim:
+            claim = {k: claim[k] for k in ("generation", "status")}
+            self.keep("INSERT OR REPLACE INTO claim VALUES(?, ?, ?)", (pr, stamp, json.dumps(claim)))
+        return claim
+
+    def keep(self, sql, values):
+        """Store a copy. It can be made again, so nothing waits for the disk."""
+        with self.reading() as db:
+            db.execute("PRAGMA synchronous=NORMAL")
+            try:
+                db.execute(sql, values)
+            finally:
+                db.execute("PRAGMA synchronous=FULL")
 
     def rows(self, page):
         """{pr: row} of a page, removed ones too."""
@@ -383,7 +443,9 @@ class Pages:
         done, tried = 0, set()
         while True:
             # looked up again each time: a label page makes its landing page owed
-            page = next((p["page"] for p in self.owed() if p["due"] <= time.time() and p["page"] not in tried), None)
+            ready = [p for p in self.owed() if p["due"] <= time.time() and p["page"] not in tried]
+            # the one ready longest, so that one which keeps failing takes its turn
+            page = min(ready, key=lambda p: max(p["due"], p["since"]))["page"] if ready else None
             if page is None or (tried and time.monotonic() >= deadline):
                 return done
             tried.add(page)
@@ -420,6 +482,11 @@ class Pages:
                 for table in ("listing", "page"):
                     db.execute("DELETE FROM %s WHERE page IN (%s)" % (table, marks), group)
             gone += group
+        listed = "FROM listing WHERE NOT json_extract(row, '$.removed')"
+        with self.write() as db:
+            db.execute("DELETE FROM review WHERE (pr, generation) NOT IN (SELECT pr, json_extract(row, '$.generation') %s "
+                       "AND json_extract(row, '$.generation') NOT NULL)" % listed)
+            db.execute("DELETE FROM claim WHERE pr NOT IN (SELECT pr %s)" % listed)
         return gone
 
     @staticmethod

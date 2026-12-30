@@ -205,6 +205,12 @@ class Store:
             verified.add((str(path), pointer["digest"]))
         return read(path / "bundle.json")
 
+    def recheck(self, pr, generation):
+        """Have the next read of a review check its digest again."""
+        path = str(self.pr_dir(pr) / "generations" / str(generation))
+        verified = self.__dict__.setdefault("_verified", set())
+        verified -= {seen for seen in verified if seen[0] == path}
+
     def chain(self, pr):
         pointer = self.current(pr)
         last = float("inf")

@@ -117,6 +117,27 @@ class Uploads(PagesCase):
         self.assertEqual(self.drain(), 1)
         self.assertEqual((self.uploads(), self.owed()), ([PAGE], []))
 
+    def test_a_page_that_keeps_failing_takes_its_turn(self):
+        pages = ["page:end/%s" % n for n in "abc"]
+        for page in pages:
+            self.see(page, ticket=1)
+        self.pages.deliver, tried = lambda adapter, page, deadline: tried.append(page) or self.fails(), []
+        clock, real = [0], time.time
+        with patch("review_pages.time.time", lambda: real() + clock[0]):
+            for _ in range(4):              # each pass has time for one
+                self.pages.drain(self.adapter, time.monotonic())
+                clock[0] += 7200            # and by the next, all are due
+            self.assertEqual(tried, pages + pages[:1])
+            for n in range(3):              # nor do new ones go before it for ever
+                self.see("page:end/new%d" % n, ticket=1)
+                self.pages.drain(self.adapter, time.monotonic())
+                clock[0] += 7200
+        self.assertEqual(tried[4:], ["page:end/b", "page:end/c", "page:end/a"])
+
+    @staticmethod
+    def fails():
+        raise OSError("delivery deadline")
+
     def test_seeing_the_same_again_owes_nothing_and_adds_nothing(self):
         def count():
             with self.pages.reading() as db:
@@ -334,6 +355,76 @@ class Reviews(PagesCase):
         self.pages = self.store.pages
         self.store.recover_slice(seconds=5)
         self.assertEqual(self.owed(), [PAGE])
+
+    def render(self, page=PAGE):
+        from review_render import Renderer
+        return Renderer(self.store).render(page)
+
+    def kept(self, table="review"):
+        with self.pages.reading() as db:
+            return [tuple(r) for r in db.execute("SELECT * FROM %s ORDER BY 1, 2" % table)]
+
+    def test_a_review_is_read_from_its_bundle_once(self):
+        self.see(ticket=1)
+        self.accept()
+        with patch("review_render.part", lambda bundle: bundle):
+            whole = self.render()
+        with self.pages.write() as db:
+            db.execute("DELETE FROM review")
+        first = self.render()
+        self.assertEqual(first, whole)
+        reads = []
+        with patch.object(Store, "bundle", lambda *a: reads.append(a)), \
+                patch.object(Store, "claim", lambda *a: reads.append(a)):
+            self.assertEqual(self.render(), first)
+        self.assertEqual(reads, [])
+        with self.pages.write() as db:
+            db.execute("UPDATE review SET version = 0, part = '{}'")
+        self.assertEqual(self.render(), first)      # what another version kept is not used
+
+    def test_a_damaged_review_is_neither_shown_nor_kept(self):
+        self.see(ticket=1)
+        self.accept()
+        path = self.store.pr_dir(PR) / "generations/1/bundle.json"
+        good = path.read_text()
+        self.store.bundle(PR)               # this process has checked it once
+        path.write_text(good + " ")
+        self.pages.refresh(PR)
+        with self.assertRaisesRegex(ValueError, "digest"):
+            self.render()
+        self.assertEqual(self.kept(), [])
+        path.write_text(good)
+        self.render()
+        self.assertEqual(len(self.kept()), 1)
+
+    def test_a_comment_and_a_new_claim_show_on_a_kept_review(self):
+        self.see(ticket=1)
+        self.accept(intents=[dict(kind="comment", target=PR)])
+        self.assertNotIn(b"https://c/1", self.render())
+        self.assertIsNone(self.kept()[0][4])
+        ident = delivery_id(PR, 1, "comment", PR)
+        self.store.receipt(dict(id=ident, kind="comment", target=PR, pr=PR, generation=1), "posted", url="https://c/1")
+        self.assertIn(b"https://c/1", self.render())
+        self.assertIsNotNone(self.kept()[0][4])
+        self.assertNotIn(b"Review active", self.render())
+        with try_lock(self.store.locks, PR) as lock:
+            complete_claim(self.store, lock, run="two", request="two", pr=PR)
+        self.assertIn(b"Review active", self.render())
+
+    def test_only_reviews_still_listed_are_kept(self):
+        self.see(ticket=1)
+        self.see(pr=OTHER, ticket=1)
+        self.accept()
+        self.accept(OTHER)
+        self.render()
+        self.pages.expire()
+        self.assertEqual([r[:2] for r in self.kept()], [(PR, 1), (OTHER, 1)])
+        self.accept(run="two")
+        self.render()
+        self.see(pr=OTHER, ticket=2, removed=True)
+        self.pages.expire()
+        self.assertEqual([r[:2] for r in self.kept()], [(PR, 2)])
+        self.assertEqual([r[0] for r in self.kept("claim")], [PR])
 
     def test_a_posted_comment_updates_the_pages_and_waits_only_for_its_report(self):
         report = "page:end/PRReviews/1/index.html"

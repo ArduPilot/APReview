@@ -1,7 +1,7 @@
 # One small state store
 
 30 December 2026, revised after review by Codex. `runner/bin/review_pages.py`
-and `review-pages-import.py`; not yet deployed.
+and `review-pages-import.py`; live on blu6 since 31 December.
 
 ## The fault
 
@@ -39,6 +39,14 @@ reasons. It can be reduced later on its own merits, or not at all.
 | --- | --- | --- |
 | `page` | page | `changed` and `published` counters, where it goes, retry time, error |
 | `listing` | page, PR | today's row unchanged: ticket, removed, unreachable, CI, progress, step, generation; and a digest of what the page shows for it |
+
+| `review` | PR, generation | a copy of what a page shows of an accepted review, and its comments' links |
+| `claim` | PR | a copy of the claim's generation and status, and which `claim.json` it is from |
+
+The last two save a page of 660 PRs from reading, and checking the evidence of,
+every review on it each time it is rendered. A review is checked against its
+digest before it is copied. Copies of reviews no page lists are deleted, and all
+of them can be made again. Together they are about 13 MB.
 
 Tens of pages and a few thousand listings. A sweep that sees the same PRs again
 adds no rows.
