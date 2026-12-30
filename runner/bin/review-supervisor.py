@@ -20,6 +20,7 @@ import review_metrics
 from review_discovery import Discovery, LABELS
 from review_github import GitHub, RateLimited
 from review_delivery import Delivery, delivery_settings
+from review_checkout import release as release_checkout
 from review_inference import prepare as prepare_inference
 
 KINDS = ("primary", "cold", "validation", "reconciliation")
@@ -961,7 +962,15 @@ class Supervisor:
         manager = read(Path(path) / "manager.json", {})
         if alive(manager) or time.time() - job["registered"] < 1:
             return "live"
-        return "failed" if cleanup_attempt(Path(path), time.monotonic() + 5) else "blocked"
+        if not cleanup_attempt(Path(path), time.monotonic() + 5):
+            return "blocked"
+        if "checkout" in job:
+            # its guardian died without giving the checkout back
+            try:
+                release_checkout(job["checkout"]["slot"], path)
+            except (OSError, ValueError) as error:
+                print("checkout not released: %s" % str(error)[:200], file=sys.stderr)
+        return "failed"
 
     def start_attempt(self, candidate, kind, claim):
         pr = candidate["pr"]

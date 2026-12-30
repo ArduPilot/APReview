@@ -28,6 +28,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from review_checkout import idle  # noqa: E402
 from review_guardian import alive, scratch_waste  # noqa: E402
 from review_lock import boot_id  # noqa: E402
 from review_lock import acquire, canonical, region, try_lock  # noqa: E402
@@ -44,6 +45,7 @@ OWNED = {
     "recovered.json", "followup-coverage.json", "page-queue.db", "page-queue.db-journal",
     # review-shadow.py prunes its own
     "shadow",
+    "checkouts",
 }
 # Caches agents made inside the store before passes were given shared ones
 # under $REVIEW_ROOT/cache are litter like the rest once they go quiet.
@@ -67,6 +69,8 @@ VENV_DAYS = 14
 # every reader falls back to the ledger, which keeps the file's write time;
 # a file only saves a query, so keep only the receipts the drain touches most
 RECEIPT_DAYS = 2
+# a checkout slot no pass has borrowed for this long
+CHECKOUT_DAYS = 7
 HTTP_CACHE_DAYS = 14
 
 
@@ -668,6 +672,24 @@ class GC:
             else:
                 self.remove("venvs", entry)
 
+    def checkouts(self, processes):
+        """Checkout slots left over from a busier week."""
+        cutoff = self.now - CHECKOUT_DAYS * 86400
+        if (self.data / "checkouts").is_symlink():
+            self.skip("checkouts", "symlink")
+            return
+        for slot in sorted(self.data.glob("checkouts/*/[0-9]*")):
+            if self.spent():
+                return
+            if slot.is_symlink() or slot.parent.is_symlink():
+                self.skip("checkouts", "symlink")
+            elif not idle(slot) or used(slot, processes):
+                self.skip("checkouts", "in use")
+            elif slot.stat().st_mtime > cutoff:         # each lease renames a file in it
+                self.skip("checkouts", "recent")
+            else:
+                self.remove("checkouts", slot)
+
     def http_cache(self, processes):
         """Conditional-request cache entries not used for HTTP_CACHE_DAYS: a
         lost entry only costs one full answer from GitHub."""
@@ -776,6 +798,7 @@ def main():
             processes = in_use()
             gc.remember_references()
             gc.attempts(pinned_attempts(data), processes)
+            gc.checkouts(processes)
             gc.prune_worktrees()
             gc.litter(processes)
             gc.scratch(processes)

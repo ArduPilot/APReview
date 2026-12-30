@@ -2071,7 +2071,7 @@ class RealInference(unittest.TestCase):
         self.assertEqual(skeleton_file, skeleton(job))
         self.assertEqual([x["id"] for x in skeleton_file["previous"]], ["previous:1"])
         readme = (inputs / "README.md").read_text()
-        for needle in (str(path / "evidence"), str(path / "wt"), "`diff`: the PR diff at the pinned head, ",
+        for needle in (str(path / "evidence"), job["worktree"], "`diff`: the PR diff at the pinned head, ",
                        "6 lines", "`rules`: the repository's house rules, ", "check " + str(path / FILES["primary"]),
                        "inputs/manifest.json", "inputs/result-skeleton.json ("):
             self.assertIn(needle, readme)
@@ -2217,7 +2217,9 @@ class RealInference(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(read_result(path / FILES[kind], job)["status"], "complete")
             observed = read(path / "observed.json")
-            self.assertEqual(observed["cwd"], str(path / "wt"))
+            worktree = Path(job["worktree"])
+            self.assertEqual(worktree, self.store.root / "checkouts/owner__repo/0/wt")
+            self.assertEqual(observed["cwd"], str(worktree))
             self.assertEqual(observed["env"]["BUILDLOGS"], str(path / "buildlogs"))
             # scratch work stays inside the attempt, where GC can find it
             self.assertEqual(observed["env"]["REVIEW_SCRATCH"], str(path / "scratch"))
@@ -2230,7 +2232,7 @@ class RealInference(unittest.TestCase):
             self.assertIn("Frozen " + kind + " prompt", " ".join(observed["argv"]))
             self.assertIn(str(self.root / "granted"), observed["argv"])
             self.assertEqual(
-                subprocess.check_output(["git", "-C", str(path / "wt"), "rev-parse", "HEAD"])
+                subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"])
                 .decode()
                 .strip(),
                 self.head,
@@ -2281,13 +2283,13 @@ class RealInference(unittest.TestCase):
             self.assertTrue((path.parent / "observed.json").exists())
             self.assertFalse((path.parent / "wt").exists())
 
-    def test_worktree_git_keeps_refresh_lease_when_controller_dies(self):
+    def test_checkout_git_keeps_refresh_lease_when_controller_dies(self):
         gitbin = self.root / "gitbin"
         gitbin.mkdir()
         ready = self.root / "git-ready"
         executable = gitbin / "git"
         executable.write_text(
-            "#!/usr/bin/env python3\nimport pathlib,sys,time\nif 'worktree' in sys.argv:\n pathlib.Path("
+            "#!/usr/bin/env python3\nimport pathlib,sys,time\nif 'reset' in sys.argv:\n pathlib.Path("
             + repr(str(ready))
             + ").touch()\n time.sleep(2)\n"
         )

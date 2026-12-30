@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 
+import review_checkout
 from review_lock import acquire
 from review_store import atomic, mkdir
 
@@ -25,7 +26,6 @@ def prepare(store, path, job, config):
 
 def _prepare(store, path, job, config):
     reference = Path(config["reference_clones"][job["repository"]]).resolve()
-    worktree = path / "wt"
     deadline = time.monotonic() + config.get("permit_timeout", 120)
     lock = acquire(store.locks, "refresh", deadline, shared=True)
     if lock is None:
@@ -39,30 +39,22 @@ def _prepare(store, path, job, config):
         )
         if any(line.split()[-1].lower() == "true" for line in check.stdout.splitlines()):
             raise OSError("partial reference clones are forbidden")
-        subprocess.run(
-            [
-                "git",
-                "-C",
-                str(reference),
-                "worktree",
-                "add",
-                "--detach",
-                str(worktree),
-                job["head"],
-            ],
-            check=True,
-            capture_output=True,
-            timeout=max(1, deadline - time.monotonic()),
-            pass_fds=(lock.fd,),
-        )
-    configure_attempt(store, path, job, config)
+        slot, borrowed = review_checkout.take(store, job["repository"], job["head"], path, deadline)
+        try:
+            with borrowed:
+                reused = review_checkout.checkout(slot, reference, job["head"], deadline, fds=(lock.fd, borrowed.fd))
+            job["checkout"] = dict(slot=str(slot), attempt=str(path), reused=reused)
+            configure_attempt(store, path, job, config)
+        except BaseException:
+            review_checkout.release(slot, path)
+            raise
 
 
 def configure_attempt(store, path, job, config):
     """Configure a pass after its caller has populated the pinned worktree."""
     provider = config["providers"][job["provider"]]
     reference = Path(config["reference_clones"][job["repository"]]).resolve()
-    worktree = path / "wt"
+    worktree = Path(job["checkout"]["slot"]) / "wt" if "checkout" in job else path / "wt"
     logs = path / "buildlogs"
     mkdir(logs)
     scratch = path / "scratch"
@@ -121,7 +113,7 @@ def configure_attempt(store, path, job, config):
     else:
         prompt += "Schema validator: " + str(BIN / "review_schema.py") + "\n"
     prompt += "Repository house rules:\n" + job.get("rules", "")
-    grants = list(dict.fromkeys([str(path), *provider.get("granted_directories", [])]))
+    grants = list(dict.fromkeys([str(path), str(worktree), *provider.get("granted_directories", [])]))
     if job["provider"] == "claude":
         command = [
             "claude",
@@ -188,7 +180,7 @@ JOB_INPUTS = {"title": "the PR title", "diff": "the PR diff at the pinned head",
 RUNNER_FIELDS = {"schema", "run", "job", "attempt", "generation", "kind", "provider", "account",
                  "exclusive_account", "account_slots", "input_digest", "abort_path", "registered", "env",
                  "wall_timeout", "pool_size", "permit_timeout", "command", "cli_command", "stub",
-                 "configuration", "worktree", "reference_clone", "refused_before", "fallback", "presentation",
+                 "configuration", "worktree", "checkout", "reference_clone", "refused_before", "fallback", "presentation",
                  "result_sources"}
 
 
@@ -305,6 +297,9 @@ def verify_inputs(path, renderer=None):
 def cleanup(store, job):
     if not job.get("worktree"):
         return
+    if "checkout" in job:
+        review_checkout.finish(job)
+        return
     lock = acquire(store.locks, "refresh", time.monotonic() + 5, shared=True)
     if lock is None:
         return
@@ -345,7 +340,10 @@ def main():
     # Prefetch dependencies before any test enters an isolated network namespace.
     others = (job.get("configuration") or {}).get("reference_clones", {}).values()
     try:
-        init_submodules(job["worktree"], job.get("reference_clone"), others)
+        if "checkout" in job:
+            review_checkout.populate(job, others)
+        else:
+            init_submodules(job["worktree"], job.get("reference_clone"), others)
     except MissingSubmodules as error:
         result = missing_result(job, error.args[0])
         if result is None:
@@ -490,6 +488,33 @@ def missing_result(job, missing):
     return result
 
 
+def upstream(url):
+    """GitHub no longer serves git://."""
+    return re.sub(r"^git://github\.com/", "https://github.com/", url)
+
+
+def fetch_commit(repo, commit, url, deadline, options=(), local=False, only=()):
+    """Fetch one commit (or a refspec) into a submodule's repository, from
+    upstream or a clone here."""
+    if not local:
+        print("submodules: fetching %s into %s from %s" % (commit[:10], repo, url), file=sys.stderr, flush=True)
+    fetch = ["git", *(["-c", "protocol.file.allow=always"] if local else []), *options, "fetch", *only, "--no-tags", "--", url, commit]
+    # a URL from the PR's own .gitmodules may use only what git allows a submodule
+    done = subprocess.run(fetch, cwd=repo, capture_output=True, text=True, errors="replace",
+                          env=dict(os.environ, LC_ALL="C", GIT_PROTOCOL_FROM_USER="0"),
+                          timeout=remaining(deadline, fetch))
+    if not local:
+        sys.stderr.write(done.stdout + done.stderr)
+    return done
+
+
+def refused(done, commit):
+    """Whether upstream itself refused the commit (v2, else v0); anything
+    else is a failure."""
+    return re.search(r"^(fatal: remote error: upload-pack: not our ref|"
+                     r"error: Server does not allow request for unadvertised object) %s$" % commit, done.stderr, re.M)
+
+
 def init_submodules(worktree, reference=None, others=()):
     if not (Path(worktree) / ".gitmodules").exists():
         return
@@ -530,19 +555,11 @@ def init_submodules(worktree, reference=None, others=()):
                 lookup = ["git", "config", "--get", "remote.origin.url"]
                 url = subprocess.run(lookup, cwd=module, check=True, capture_output=True, text=True,
                                      timeout=min(20, remaining(deadline, lookup))).stdout.strip()
-                # GitHub no longer serves git://
-                url = re.sub(r"^git://github\.com/", "https://github.com/", url)
-                print("submodules: fetching %s into %s from %s" % (commit[:10], module, url), file=sys.stderr, flush=True)
-                fetch = ["git", "fetch", "--no-tags", url, commit]
-                done = subprocess.run(fetch, cwd=module, capture_output=True, text=True, errors="replace",
-                                      env=dict(os.environ, LC_ALL="C"), timeout=remaining(deadline, fetch))
-                sys.stderr.write(done.stdout + done.stderr)
+                url = upstream(url)
+                done = fetch_commit(module, commit, url, deadline)
                 if done.returncode:
-                    # only upstream refusing the commit (v2, else v0); anything else is a failure
-                    refused = r"^(fatal: remote error: upload-pack: not our ref|" \
-                              r"error: Server does not allow request for unadvertised object) %s$" % commit
-                    if not re.search(refused, done.stderr, re.M):
-                        raise subprocess.CalledProcessError(done.returncode, fetch)
+                    if not refused(done, commit):
+                        raise subprocess.CalledProcessError(done.returncode, done.args)
                     unpublished.append((os.path.relpath(module, worktree), commit, url))
                 fetched.add((module, commit))
             except subprocess.SubprocessError as error:

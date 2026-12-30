@@ -19,7 +19,8 @@ Run data and scripts live under `~/review`, which is `$REVIEW_ROOT`:
 | `~/review/bin/` | the scripts from `runner/bin/` in this repo |
 | `~/review/etc/` | `local.conf`, `routing.json`, the crontab |
 | `~/review/data/` | the store and all scratch. `$REVIEW_DATA` |
-| `~/review/data/runs/` | one directory per run, its attempts (worktree, evidence, result) inside |
+| `~/review/data/runs/` | one directory per run, its attempts (scratch, evidence, result) inside |
+| `~/review/data/checkouts/` | the checkouts passes borrow, a few per repository, kept from one pass to the next |
 | `~/review/data/results/`, `outbox/`, `receipts/`, `membership/` | accepted reviews, owed deliveries, delivered ones, page rows |
 | `~/review/data/references/` | the reference clones passes check out from, one per repository |
 | `~/review/data/locks` | the one lock file every run, pass and drain shares. Never replace it |
@@ -195,10 +196,18 @@ last login session ends unless `loginctl enable-linger` is set. Each unit is
 throttled (`MemoryHigh`) at 80% of RAM divided by the build slots and killed
 (`MemoryMax`) past 40% of RAM.
 
-**Every pass gets a two-level working directory.** The checkout is
-`runs/<run>/attempts/<attempt>/wt`, a detached worktree of the reference clone, so
-`autotest.py`'s `../buildlogs` — and the `autotest.lck` in it — stays inside that
-attempt's own directory. Sibling checkouts sharing a parent serialise on one lock,
+**Every pass has a checkout to itself, borrowed.** It is
+`checkouts/<repository>/<n>/wt`, held under `lease.json` until the pass's processes
+are gone. An ardupilot checkout is 1.3 GB, so the next pass there moves it to its own
+commit and cleans it, and git writes only the files that differ. Beside it, `git/` is
+a git directory with no objects of its own: it borrows the reference clone's, and each
+submodule's borrows those of the reference clone's submodule, so a commit fetched for
+one slot is there for all. Settings, hooks and refs are the slot's own and written
+again for each pass; only the index is kept. A commit fetched for a submodule is kept
+in the shared repository under `refs/apreview/<URL>/`, since a commit one PR's fork
+has says nothing about another PR's upstream. Slots appear as passes need them and GC
+removes one unused for a week. The slot's own directory level keeps `autotest.py`'s `../buildlogs` —
+and the `autotest.lck` in it — private to the pass. Sibling checkouts sharing a parent serialise on one lock,
 however well their networks are isolated.
 
 **Never `--uds`.** AF_UNIX changes the SITL anti-lag throttle from 1024 to 65536
@@ -209,7 +218,7 @@ wraps the *test*, not itself: inside the namespace `lo` is the only interface, s
 CLI started there cannot reach its own model API.
 
 **Reference clones are full clones.** Discovery fetches each PR's head into the
-reference clone, and a pass gets a worktree of it, so nothing is downloaded twice. A
+reference clone, and a pass's checkout borrows its objects, so nothing is downloaded twice. A
 partial clone (`--filter`) is refused when a pass is prepared.
 
 ## Accounts

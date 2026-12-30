@@ -11,6 +11,9 @@ import time
 import unittest
 
 BIN = Path(__file__).resolve().parents[1] / "bin"
+sys.path.insert(0, str(BIN))
+from review_guardian import identity  # noqa: E402
+
 OLD = time.time() - 10 * 86400
 
 
@@ -164,6 +167,17 @@ class GC(unittest.TestCase):
         self.assertTrue((published / "job.json").exists())
         listed = subprocess.run(["git", "-C", str(reference), "worktree", "list"], capture_output=True, text=True).stdout
         self.assertNotIn("orphan", listed)
+
+    def test_only_a_checkout_nobody_has_borrowed_for_a_week_goes(self):
+        base = self.data / "checkouts" / "o__r"
+        leased = {"attempt": str(self.root / "gone"), "holder": identity()}
+        for slot, lease, age in (("0", None, time.time()), ("1", leased, OLD), ("2", None, OLD)):
+            write(base / slot / "wt" / "file")
+            if lease:
+                write(base / slot / "lease.json", lease)
+            age_tree(base / slot, age)
+        self.gc("--apply")
+        self.assertEqual(sorted(p.name for p in base.iterdir()), ["0", "1"])
 
     def test_worktrees_are_pruned_in_configured_reference_clones_too(self):
         elsewhere = self.root / "clones" / "repo"

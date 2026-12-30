@@ -130,6 +130,17 @@ def jail(path, job):
     return command + ["--chdir", job["worktree"], "--"]
 
 
+def relocated(job, original, path):
+    """The job with every path moved to the shadow's own directory. The
+    original may have run in a borrowed checkout: that is not ours to use."""
+    job = dict(job)
+    borrowed = job["worktree"] if job.pop("checkout", None) else None
+    text = json.dumps(job)
+    if borrowed:
+        text = text.replace(borrowed, str(path / "wt"))
+    return dict(json.loads(text.replace(original, str(path))), worktree=str(path / "wt"))
+
+
 def shadow(attempt, job):
     name = "%s-%s" % (job["pr"].split(":", 1)[1].replace("/", "_").replace("#", "_"), attempt.name[:12])
     path = SHADOW / name
@@ -137,9 +148,7 @@ def shadow(attempt, job):
     for sub in ("scratch", "buildlogs", "evidence"):
         (path / sub).mkdir(parents=True)
     original = str(attempt)
-    moved = lambda value: json.loads(json.dumps(value).replace(original, str(path)))
-    job = moved(job)
-    job["worktree"] = str(path / "wt")
+    job = relocated(job, original, path)
     atomic(path / "job.json", job)
     store = Store(DATA)
     entry = dict(pr=job["pr"], head=job["head"], attempt=original, shadow=str(path), model=MODEL,
