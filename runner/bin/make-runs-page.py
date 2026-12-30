@@ -740,8 +740,8 @@ def outbox():
 
 
 def queue_rows():
-    """Work waiting anywhere in the store: the outbox by kind, journalled
-    page operations not yet fanned out, and PRs and passes inside live runs."""
+    """Work waiting anywhere in the store: the outbox by kind, pages to upload,
+    and PRs and passes inside live runs."""
     from review_store import Store
     settled_states = Store.SETTLED
     t = time.time()
@@ -783,7 +783,7 @@ def queue_rows():
             except TimeoutError:
                 unchecked += 1
         k['oldest'] = max(k['oldest'] or 0, t - created)
-    order = ['projection', 'publish', 'comment', 'note', 'annotation', 'deprecate', 'board']
+    order = ['publish', 'comment', 'note', 'deprecate', 'board']
     total = dict(n=0, ready=0, waiting=0, retrying=0, failing=0, oldest=None)
     for name in sorted(kinds, key=lambda x: (order.index(x) if x in order else 99, x)):
         k = kinds[name]
@@ -797,32 +797,16 @@ def queue_rows():
         ['%d not read in time' % unread] * bool(unread)
         + ['%d of unknown readiness' % unchecked] * bool(unchecked)) or ('' if entries else 'empty')))
 
-    # a drain may have receipted and removed entries since they were looked up
-    receipts = {k: v for k, v in receipts.items() if v is not None}
-    ops, oldest = 0, None
-    journals = glob.glob(os.path.join(DATA, 'operations', '*.json'))
-    unexamined = 0
-    for i, path in enumerate(journals):
-        if time.monotonic() >= deadline:
-            unexamined += len(journals) - i
-            break
-        try:
-            op = json.load(open(path))
-            mtime = os.path.getmtime(path)
-        except Exception:
-            continue
-        try:
-            fanned = all(os.path.exists(os.path.join(DATA, 'outbox', i['id'] + '.json')) or receipt(i['id']) is not None
-                         for i in op.get('intents', []))
-        except TimeoutError:
-            unexamined += 1
-            continue
-        if not fanned:
-            ops += 1
-            oldest = max(oldest or 0, t - mtime)
-    rows.append(('page operations not yet in the outbox', dict(n=ops, oldest=oldest),
-                 '%d not examined' % unexamined if unexamined
-                 else 'fanned out by the next drain\'s recovery' if ops else ''))
+    try:
+        pages = store.pages.owed()
+        rows.append(('pages to upload',
+                     dict(n=len(pages), ready=sum(p['due'] <= t and not p['failures'] for p in pages),
+                          retrying=sum(0 < p['failures'] < 5 for p in pages),
+                          failing=sum(p['failures'] >= 5 for p in pages),
+                          oldest=max((t - p['since'] for p in pages), default=None)),
+                     next(('%s: %s' % (p['page'], p['error']) for p in pages if p['error']), '')))
+    except Exception as error:
+        rows.append(('pages to upload', dict(n=0, failing=1), str(error)))
 
     pending = review = passes = 0
     live = [sv for sv in SUMMARIES if sv.get('liveness') == 'live' and sv.get('state') != 'complete']
@@ -856,7 +840,7 @@ def queue_rows():
     out = []
     for name, k, note in rows:
         cell = lambda f: ('<td data-sort="%d">%d</td>' % (k[f], k[f])) if f in k else '<td data-sort="-1">&mdash;</td>'
-        bad = k.get('failing') or k.get('unread') or (k.get('n') and name.startswith('outbox') and (k.get('oldest') or 0) > 3600) \
+        bad = k.get('failing') or k.get('unread') or (k.get('n') and name.startswith(('outbox', 'pages')) and (k.get('oldest') or 0) > 3600) \
             or (name.startswith('store files') and k['n'] > 1000000) \
             or (name.startswith('drainer') and (k.get('oldest') or 0) > 600)
         out.append('<tr%s><td>%s</td>%s%s%s%s%s<td data-sort="%d">%s</td><td class="wrap"><span class="sub">%s</span></td></tr>' % (

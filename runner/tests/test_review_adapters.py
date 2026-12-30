@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Slice-two contracts: fixture reads, git history, served bytes and durable sends."""
 
+import datetime
 import base64
 import http.client
 import copy
@@ -17,7 +18,9 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from review_fixtures import BIN, PR, candidate, complete_claim, stop, until, workspace, python
+from review_fixtures import BIN, PR, candidate, complete_claim, list_rows, stop, until, workspace, python
+import review_pages
+from review_pages import Pages
 from review_store import Store, atomic, delivery_id, digest, read
 from review_lock import try_lock
 from review_github import GitHub
@@ -25,6 +28,9 @@ from review_discovery import Discovery, POST, normal_patch, rebase_only
 from review_render import Renderer, sha, verify
 from review_delivery import Board, Delivery, Posting, Publication, comment_body, delivery_marker
 from review_inference import prepare
+
+
+review_pages.KEEP_DAYS = 10 ** 5         # the dates below are long past
 
 
 class FakeGitHub:
@@ -373,7 +379,7 @@ class DiscoveryContract(unittest.TestCase):
     def test_a_pr_that_left_the_followup_window_is_unlisted(self):
         page = "page:review/DevCallReviews/followups/devcall_pr_reviews.html"
         listed, gone, removed = PR, "pr:owner/repo#2", "pr:owner/repo#3"
-        self.store.merge_membership(page, {listed: dict(ticket=1, removed=False),
+        list_rows(self.store, page, {listed: dict(ticket=1, removed=False),
                                            gone: dict(ticket=1, removed=False),
                                            removed: dict(ticket=1, removed=True)})
         self.discover.swept = Mock(return_value={"owner/repo": {}})
@@ -405,7 +411,7 @@ class DiscoveryContract(unittest.TestCase):
 
     def test_a_listed_pr_found_only_by_a_human_comment_is_unlisted(self):
         page = "page:review/DevCallReviews/followups/devcall_pr_reviews.html"
-        self.store.merge_membership(page, {"pr:owner/repo#3": dict(ticket=1, removed=False)})
+        list_rows(self.store, page, {"pr:owner/repo#3": dict(ticket=1, removed=False)})
         human = [dict(kind="comment", login="new-bot", id=1, at="1", body="looks good to me")]
         self.assertEqual(self.off_page(self.found, human), [])
         self.assertEqual(self.discover.unlisted["prs"], ["pr:owner/repo#3"])
@@ -1201,8 +1207,7 @@ class RenderContract(unittest.TestCase):
 
     def test_pending_keeps_previous_head_and_progress_below_review(self):
         page = "page:test/report.html"
-        self.store.merge_membership(
-            page, {PR: dict(ticket=1, removed=False, progress="reviewing new head")}
+        list_rows(self.store, page, {PR: dict(ticket=1, removed=False, progress="reviewing new head")}
         )
         with try_lock(self.store.locks, PR) as lock:
             claim = self.store.allocate(lock, PR, "next-run", "next-request", candidate())
@@ -1211,19 +1216,17 @@ class RenderContract(unittest.TestCase):
         raw = self.renderer.render(page)
         self.assertIn(('heads="1:' + "a" * 40 + '"').encode(), raw)
         self.assertGreater(raw.index(b"reviewing new head"), raw.index(b"Stub review."))
-        self.store.merge_membership(page, {PR: dict(ticket=2, removed=True)})
+        list_rows(self.store, page, {PR: dict(ticket=2, removed=True)})
         self.assertEqual(verify(self.renderer.render(page))["sections"], [])
 
     def test_ci_observation_time_is_not_a_ci_state_change(self):
         ci = dict(state="passing", head="a" * 40, at="2026-09-28T10:00:00Z")
         accepted(self.store, ci=ci)
         page = "page:test/ci.html"
-        self.store.merge_membership(
-            page, {PR: dict(ticket=1, removed=False, ci=dict(ci, at="2026-09-28T11:00:00Z"))}
+        list_rows(self.store, page, {PR: dict(ticket=1, removed=False, ci=dict(ci, at="2026-09-28T11:00:00Z"))}
         )
         self.assertNotIn(b"CI updated", self.renderer.render(page))
-        self.store.merge_membership(
-            page,
+        list_rows(self.store, page,
             {
                 PR: dict(
                     ticket=2, removed=False, ci=dict(ci, state="failing", at="2026-09-28T12:00:00Z")
@@ -1241,8 +1244,8 @@ class RenderContract(unittest.TestCase):
         from review_handoff import legacy_bundle
         lock = __import__("review_lock").try_lock(self.store.locks, "pr:owner/repo#9")
         with lock:
-            legacy_bundle(self.store, "pr:owner/repo#9", dict(head="c" * 10, section=legacy), page, 1, {})
-        self.store.merge_membership(page, {"pr:owner/repo#9": dict(ticket=2, removed=False, generation=0)})
+            legacy_bundle(self.store, "pr:owner/repo#9", dict(head="c" * 10, section=legacy), {})
+        list_rows(self.store, page, {"pr:owner/repo#9": dict(ticket=2, removed=False, generation=0)})
         raw = self.renderer.render(page).decode()
         self.assertIn("<title>ArduPilot DevCallEU PR reviews</title>", raw)
         self.assertIn("<h2>Contents</h2>", raw)
@@ -1257,7 +1260,7 @@ class RenderContract(unittest.TestCase):
         # people open DevCallReviews/<date>/devcall_pr_reviews.html for a call;
         # it must hold the reviews, not a list of links
         target = "page:test/DevCallReviews/2026_09_30/DevCallEU/devcall_pr_reviews.html"
-        self.store.merge_membership(target, {PR: dict(ticket=1, removed=False,
+        list_rows(self.store, target, {PR: dict(ticket=1, removed=False,
                                                       generation=self.bundle["generation"])})
         anchor = verify(self.renderer.render(target))["sections"]
         self.assertEqual([x["pr"] for x in anchor], [PR])
@@ -1349,49 +1352,42 @@ class LocalPublication(unittest.TestCase):
 
     def test_a_local_render_proves_an_upload_current_or_not(self):
         target = "page:test/report.html"
-        self.store.merge_membership(target, {PR: dict(ticket=1, removed=False, generation=1)})
+        list_rows(self.store, target, {PR: dict(ticket=1, removed=False, generation=1)})
         claim = self.store.pr_dir(PR) / "claim.json"
         atomic(claim, dict(generation=2, status="active", attempts=[], selected={}))
         entry = dict(id="pub", pr=PR, generation="op", kind="publish", target=target, gate="page")
         with try_lock(self.store.locks, target):
             receipt = self.publisher.deliver(entry, time.monotonic() + 10)
-            # the upload reports what it rendered for each row, by the same
-            # model a controller compares observations with
-            from review_render import bundle_at, comment_receipts, row_view
-            row = read(self.store.root / "membership" / (digest(target) + ".json"))[PR]
-            bundle = bundle_at(self.store, PR, 1)
-            self.assertEqual(receipt["views"][PR], row_view(row, bundle, self.store.claim(PR),
-                                                            comment_receipts(self.store, bundle), {}))
-            self.assertTrue(Store.current_matches(self.publisher, entry, receipt))
+            self.assertTrue(Pages.matches(self.publisher, entry, receipt))
             # another publication of the page since: the upload is no longer
             # what is served, whatever the render says
             directory = self.store.root / "pages" / digest(target)
             atomic(directory / "revision.json", receipt["revision"] + 1)
-            self.assertFalse(Store.current_matches(self.publisher, entry, receipt))
+            self.assertFalse(Pages.matches(self.publisher, entry, receipt))
             atomic(directory / "revision.json", receipt["revision"])
             # an upload that replaced the page and then failed its check leaves
             # the revision alone, but its epoch still invalidates the proof
             atomic(directory / "epoch.json", receipt["epoch"] + 1)
-            self.assertFalse(Store.current_matches(self.publisher, entry, receipt))
+            self.assertFalse(Pages.matches(self.publisher, entry, receipt))
             atomic(directory / "epoch.json", receipt["epoch"])
-            self.assertTrue(Store.current_matches(self.publisher, entry, receipt))
+            self.assertTrue(Pages.matches(self.publisher, entry, receipt))
             # a claim change alters the page with membership untouched, so the
             # earlier upload no longer proves anything
             atomic(claim, dict(generation=2, status="deferred", attempts=[], selected={}))
-            self.assertFalse(Store.current_matches(self.publisher, entry, receipt))
+            self.assertFalse(Pages.matches(self.publisher, entry, receipt))
 
     def test_a_pages_confirmed_upload_settles_a_later_publish_until_it_changes(self):
         target = "page:test/report.html"
-        self.store.merge_membership(target, {PR: dict(ticket=1, removed=False, generation=1)})
+        list_rows(self.store, target, {PR: dict(ticket=1, removed=False, generation=1)})
         first = dict(id="pub1", pr=PR, generation="op1", kind="publish", target=target, gate="page")
         later = dict(first, id="pub2", generation="op2")
         with try_lock(self.store.locks, target):
             self.publisher.deliver(first, time.monotonic() + 10)
             confirmed = self.publisher.confirmed(later)
-            self.assertTrue(self.store.contained(later, confirmed, self.publisher))
-        self.store.merge_membership(target, {"pr:owner/repo#2": dict(ticket=2, removed=False)})
+            self.assertTrue(Pages.matches(self.publisher, later, confirmed))
+        list_rows(self.store, target, {"pr:owner/repo#2": dict(ticket=2, removed=False)})
         with try_lock(self.store.locks, target):
-            self.assertFalse(self.store.contained(later, confirmed, self.publisher))
+            self.assertFalse(Pages.matches(self.publisher, later, confirmed))
         # a retained generation page is never settled this way
         self.assertIsNone(self.publisher.confirmed(dict(later, retained=True)))
         # nor by an upload to another server
@@ -1401,7 +1397,7 @@ class LocalPublication(unittest.TestCase):
 
     def test_a_landing_page_keeps_its_served_sections_in_its_route_history(self):
         target = "page:test/DevCallReviews/2026_10_04/A/devcall_pr_reviews.html"
-        self.store.merge_membership(target, {PR: dict(ticket=1, removed=False, generation=1)})
+        list_rows(self.store, target, {PR: dict(ticket=1, removed=False, generation=1)})
         renderer = Renderer(self.store)
         page = dict(path="A/devcall_pr_reviews.html", anchors=[], target=target)
         body = renderer.landing("2026_10_04", {"A": page}).decode()
@@ -1422,7 +1418,7 @@ class LocalPublication(unittest.TestCase):
     def test_the_fetch_back_is_sampled_and_the_local_copy_is_the_served_one(self):
         from review_render import served_copy
         target = "page:test/report.html"
-        self.store.merge_membership(target, {PR: dict(ticket=1, removed=False, generation=1)})
+        list_rows(self.store, target, {PR: dict(ticket=1, removed=False, generation=1)})
         entry = dict(id="pub", pr=PR, generation="op", kind="publish", target=target, gate="page")
         fetched = []
         real = self.publisher.fetch
@@ -1458,7 +1454,7 @@ class LocalPublication(unittest.TestCase):
         self.migrate()                          # the cutover, before this date existed
         for label in ("DevCallTopic", "AIReview"):
             target = "page:test/DevCallReviews/2026_10_04/%s/devcall_pr_reviews.html" % label
-            self.store.merge_membership(target, {PR: dict(ticket=1, removed=False, generation=1)})
+            list_rows(self.store, target, {PR: dict(ticket=1, removed=False, generation=1)})
             with try_lock(self.store.locks, target):
                 self.publisher.deliver(dict(id="pub" + label, pr=PR, generation="op", kind="publish",
                                             target=target, gate="page"), time.monotonic() + 10)
@@ -1495,7 +1491,7 @@ class LocalPublication(unittest.TestCase):
         followup = "page:test/DevCallReviews/followups/devcall_pr_reviews.html"
         link = 'href="../followups/devcall_pr_reviews.html"'
         for target in (label, followup):
-            self.store.merge_membership(target, {PR: dict(ticket=1, removed=False, generation=1)})
+            list_rows(self.store, target, {PR: dict(ticket=1, removed=False, generation=1)})
         with try_lock(self.store.locks, label):
             self.publisher.deliver(dict(id="pub", pr=PR, generation="op", kind="publish",
                                         target=label, gate="page"), time.monotonic() + 10)
@@ -1539,7 +1535,7 @@ class LocalPublication(unittest.TestCase):
         self.assertTrue((self.store.root / "landing" / ".migrated").exists())
         # a label uploaded after the cutover joins it
         new = "page:test/DevCallReviews/2026_10_06/AIReview/devcall_pr_reviews.html"
-        self.store.merge_membership(new, {PR: dict(ticket=1, removed=False, generation=1)})
+        list_rows(self.store, new, {PR: dict(ticket=1, removed=False, generation=1)})
         with try_lock(self.store.locks, new):
             self.publisher.deliver(dict(id="pubn", pr=PR, generation="op", kind="publish",
                                         target=new, gate="page"), time.monotonic() + 10)
@@ -1683,7 +1679,7 @@ class LocalPublication(unittest.TestCase):
 
     def test_a_landing_page_includes_a_label_outside_the_standard_three(self):
         target = "page:test/DevCallReviews/2026_10_05/CustomLabel/devcall_pr_reviews.html"
-        self.store.merge_membership(target, {PR: dict(ticket=1, removed=False, generation=1)})
+        list_rows(self.store, target, {PR: dict(ticket=1, removed=False, generation=1)})
         with try_lock(self.store.locks, target):
             self.publisher.deliver(dict(id="pubc", pr=PR, generation="op", kind="publish",
                                         target=target, gate="page"), time.monotonic() + 10)
@@ -1707,46 +1703,21 @@ class LocalPublication(unittest.TestCase):
                 self.publisher.deliver(entry, time.monotonic() + 10)
         self.assertIn(option, seen)
 
-    def test_held_comment_annotation_has_its_own_locked_publication(self):
+    def test_a_held_comment_is_shown_on_the_pages_listing_the_pr(self):
         target = "page:test/report.html"
-        self.store.merge_membership(target, {PR: dict(ticket=1, removed=False, generation=1)})
+        list_rows(self.store, target, {PR: dict(ticket=1, removed=False, generation=1)},
+                  dict(endpoints=self.config["endpoints"]))
+        adapter = Delivery(self.store, FakeGitHub(), self.config)
+        self.store.pages.drain(adapter, time.monotonic() + 5)
+        self.assertEqual(self.store.pages.owed(), [])
         comment = entry_of(self.store, self.bundle, "comment")
         self.store.receipt(comment, "held", manual_command="gh pr comment --body-file held.md")
-        entry = dict(id="annotation", pr=PR, generation=1, kind="annotation", target=target)
-        adapter = Delivery(self.store, FakeGitHub(), self.config)
-        with try_lock(self.store.locks, PR) as gate:
-            stack, locks = self.store.side_locks(entry, [], gate)
-            with stack:
-                child = python(
-                    "from review_lock import try_lock; import sys; sys.exit(1 if try_lock(sys.argv[1], sys.argv[2]) else 0)",
-                    self.store.locks,
-                    target,
-                )
-                self.assertEqual(child.wait(timeout=3), 0)
-                try:
-                    receipt = adapter.deliver(entry, time.monotonic() + 5)
-                except OSError as error:
-                    self.fail(str(error))
-                self.store.receipt(entry, **receipt)
-        self.assertEqual(receipt["state"], "published")
+        with self.store.pages.write() as db:
+            db.execute("UPDATE page SET due = 0")
+        self.store.pages.drain(adapter, time.monotonic() + 5)
         body = (self.served / "report.html").read_text()
         self.assertIn("Comment held for a human", body)
         self.assertIn("gh pr comment --body-file held.md", body)
-
-    def test_a_drained_annotation_records_what_it_uploaded_on_each_row(self):
-        target = "page:test/report.html"
-        self.store.merge_membership(target, {PR: dict(ticket=1, removed=False, generation=1)})
-        entry = dict(id=digest("annotation"), pr=PR, generation=1, kind="annotation", target=target,
-                     state="owed", failures=0, next_attempt=0, created=time.time())
-        atomic(self.store.root / "outbox" / (entry["id"] + ".json"), entry)
-        self.store.drain(Delivery(self.store, FakeGitHub(), self.config), seconds=10, snapshot=[entry])
-        self.assertEqual(self.store.receipt_of(entry["id"])["state"], "published")
-        directory = self.store.root / "pages" / digest(target)
-        upload = read(directory / "confirmed.json")
-        row = read(self.store.root / "membership" / (digest(target) + ".json"))[PR]
-        self.assertIsNotNone(upload["views"][PR])
-        self.assertEqual(row["published"], dict(view=upload["views"][PR], epoch=read(directory / "epoch.json"),
-                                                destination=self.publisher.destination(target)))
 
     def test_http_success_with_wrong_page_digest_is_not_publication(self):
         entry = entry_of(self.store, self.bundle, "publish")
@@ -2503,31 +2474,6 @@ class PhaseController(unittest.TestCase):
             self.assertEqual(store.current(PR)["generation"], 2)
             self.assertEqual(read(directory / "summary.json")["state"], "complete")
 
-    def test_reused_archive_also_schedules_legacy_landing_with_all_labels(self):
-        c = candidate(
-            pr=PR,
-            mode="AIReview",
-            classification="REUSE",
-            destinations=[
-                "page:test/DevCallReviews/2026-09-28/AIReview/devcall_pr_reviews.html",
-                "page:test/DevCallReviews/2026-09-28/DevCallTopic/devcall_pr_reviews.html",
-            ],
-        )
-        with patch.dict(os.environ):
-            os.environ.pop("REVIEW_AI_STUB", None)
-            controller = self.supervisor.Supervisor(self.root, self.root / "runs" / "reuse", [c])
-            controller.initialize()
-            controller.project(c, "reuse")
-        intents = [
-            intent
-            for path in (self.root / "operations").glob("*.json")
-            for intent in read(path)["intents"]
-        ]
-        landing = [intent for intent in intents if intent.get("landing")]
-        self.assertEqual(len(landing), 1)
-        self.assertEqual(len(landing[0]["dependencies"]), 2)
-        self.assertEqual(landing[0]["gate"], "page")
-
     def test_save_does_not_rewrite_unchanged_state_every_tick(self):
         directory = self.root / "runs" / "save"
         with patch.dict(os.environ, REVIEW_AI_STUB="1"):
@@ -2556,16 +2502,9 @@ class PhaseController(unittest.TestCase):
                 c, observation=99, classification="DROPPED"
             )
             controller.claim_candidate(c)
-            patches = [
-                patch
-                for path in (self.root / "operations").glob("*.json")
-                for intent in read(path)["intents"]
-                for patch in intent.get("patches", {}).values()
-            ]
-            # journalled, or (changing nothing a page shows) merged directly
-            row = controller.store.merge_membership("page:stub/report.html", {}).get(PR, {})
-            self.assertTrue(any(p["ticket"] == 99 and p["removed"] for p in patches)
-                            or (row.get("ticket") == 99 and row.get("removed")))
+            controller.record()
+            row = controller.store.pages.rows("page:stub/report.html")[PR]
+            self.assertEqual((row["ticket"], row["removed"]), (99, True))
 
 
 class StablePages(unittest.TestCase):
@@ -2582,7 +2521,7 @@ class StablePages(unittest.TestCase):
 
     def controller(self, n):
         s = self.sv.Supervisor.__new__(self.sv.Supervisor)
-        s.store, s.run_id, s.owned = self.store, str(self.root / "runs" / str(n)), {}
+        s.store, s.run_id, s.owned, s.observed = self.store, str(self.root / "runs" / str(n)), {}, []
         s.config = {"stub": True, "mode": "followup", "phases": {}, "observation": n,
                     "configuration": {"endpoints": {"review": {"publish": "A", "url": "http://a"}}}}
         return s
@@ -2590,12 +2529,12 @@ class StablePages(unittest.TestCase):
     def drain(self, s):
         from review_store import StubAdapter
         adapter = StubAdapter(self.store.root)
-        adapter.destination_of = lambda e: s.destination(e["target"])
+        s.record()
         self.store.drain(adapter)
 
-    def journals(self, target):
-        return sum(any(i["target"] == target for i in read(p)["intents"])
-                   for p in (self.store.root / "operations").glob("*.json"))
+    def changes(self, target):
+        with self.store.pages.reading() as db:
+            return db.execute("SELECT changed FROM page WHERE page = ?", (target,)).fetchone()[0]
 
     def followup_run(self, n):
         """A followup run over one unchanged PR, through discovery."""
@@ -2629,27 +2568,27 @@ class StablePages(unittest.TestCase):
         self.drain(s)
         return s, discovery
 
-    def test_a_second_followup_over_unchanged_prs_journals_nothing_for_its_page(self):
+    def test_a_second_followup_over_unchanged_prs_changes_nothing_on_its_page(self):
         accepted(self.store)            # reviewed by us, at the head our comment told
         self.followup_run(1)
-        first = self.journals(self.PAGE)
+        first = self.changes(self.PAGE)
         self.assertGreater(first, 0)                        # new on the page
         self.followup_run(2)
-        self.assertEqual(self.journals(self.PAGE), first)   # merged unchanged
-        self.assertFalse(self.store.merge_membership(self.PAGE, {})[PR]["removed"])
+        self.assertEqual(self.changes(self.PAGE), first)   # merged unchanged
+        self.assertFalse(list_rows(self.store, self.PAGE, {})[PR]["removed"])
 
     def test_a_pr_that_left_the_window_is_taken_off_the_page(self):
         accepted(self.store)
         self.followup_run(1)
-        first = self.journals(self.PAGE)
+        first = self.changes(self.PAGE)
         s = self.controller(2)
         s.config["phases"]["initial"] = {"unlisted": dict(page=self.PAGE, ticket=2, prs=[PR])}
         s.unlist("initial")
-        self.assertEqual(self.journals(self.PAGE), first + 1)
+        s.record()
+        self.assertEqual(self.changes(self.PAGE), first + 1)
         self.drain(s)
-        row = self.store.merge_membership(self.PAGE, {})[PR]
+        row = list_rows(self.store, self.PAGE, {})[PR]
         self.assertTrue(row["removed"])
-        self.assertIsNone(row["published"]["view"])
         from review_render import Renderer
         self.assertNotIn("owner/repo#1", Renderer(self.store).render(self.PAGE).decode().split("-->", 1)[1])
         # recorded with its phase, from discovery, for a resumed run
@@ -2661,24 +2600,15 @@ class StablePages(unittest.TestCase):
             s.discovery, "unlisted", dict(page=self.PAGE, ticket=4, prs=[PR])) or []
         s.config["mode"] = "FollowUp"           # discovery normalises the spelling
         s.discover_phase("initial")
+        s.record()
         self.assertEqual(read(s.directory / "run.json")["phases"]["initial"]["unlisted"]["prs"], [PR])
-        self.assertEqual(self.store.merge_membership(self.PAGE, {})[PR]["ticket"], 4)
+        self.assertEqual(list_rows(self.store, self.PAGE, {})[PR]["ticket"], 4)
         # a later run asked again changes nothing
         s = self.controller(3)
         s.config["phases"]["initial"] = {"unlisted": dict(page=self.PAGE, ticket=3, prs=[PR])}
         s.unlist("initial")
-        self.assertEqual(self.journals(self.PAGE), first + 1)
-
-    def test_a_pre_deploy_journal_for_a_per_run_page_still_drains(self):
-        # a run created before the change has the old page in its candidates
-        s = self.controller(1)
-        s._project(dict(candidate(pr=PR, mode="followup"), destinations=[self.OLD], observation=1), "discovery")
-        self.assertEqual(self.journals(self.OLD), 1)
-        self.drain(s)
-        self.assertEqual(list((self.store.root / "outbox").glob("*.json")), [])
-        self.assertFalse(self.store.merge_membership(self.OLD, {})[PR]["removed"])
-        from review_render import Renderer
-        self.assertIn("<title>ArduPilot followup PR reviews</title>", Renderer(self.store).render(self.OLD).decode())
+        s.record()
+        self.assertEqual(self.changes(self.PAGE), first + 1)
 
     def test_frozen_pages(self):
         from review_store import frozen
@@ -2713,14 +2643,15 @@ class StablePages(unittest.TestCase):
                 self.store.accept(lock, PR, claim, [dict(kind="publish", target=retained, retained=True),
                                                     comment, *intents])
             return self.store.bundle(PR)
-        accept([dict(kind="publish", target=t) for t in live + dead], "2026-11-24")
-        bundle = accept([], "2026-11-26")
-        carried = {i["target"] for i in bundle["intents"] if i["kind"] == "publish" and not i.get("retained")}
-        self.assertEqual(carried, set(live))
-        # the new comment waits on no frozen page
-        [comment] = [i for i in bundle["intents"] if i["kind"] == "comment"]
-        dead_ids = {delivery_id(PR, bundle["generation"], "publish", t) for t in dead}
-        self.assertFalse(dead_ids & set(comment["dependencies"]))
+        accept([], "2026-11-24")
+        for target in live + dead:
+            list_rows(self.store, target, {PR: dict(ticket=1, removed=False)})
+        class Day(datetime.date):
+            today = classmethod(lambda cls: cls(2026, 11, 26))
+        with patch("review_pages.datetime.date", Day):
+            accept([], "2026-11-26")
+        shown = {t for t in live + dead if self.store.pages.rows(t).get(PR, {}).get("generation") == 2}
+        self.assertEqual(shown, set(live))
 
 
 class GitHubHttp(unittest.TestCase):

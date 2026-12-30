@@ -71,6 +71,16 @@ def complete_claim(store, lock, run="run", request="request", inputs=None, pr=PR
     return claim
 
 
+SETTINGS = {"endpoints": {name: {"publish": "/srv/", "url": "https://x/"} for name in ("end", "test", "review")}}
+
+
+def list_rows(store, page, patches, settings=SETTINGS):
+    """Observe PRs on a page as a run does; returns the page's rows."""
+    for _, error in store.pages.observe([(page, pr, patch, settings) for pr, patch in patches.items()]):
+        raise error
+    return store.pages.rows(page)
+
+
 def python(code, *args, **kwargs):
     env = dict(os.environ, PYTHONPATH=str(BIN), PYTHONDONTWRITEBYTECODE="1")
     return subprocess.Popen([sys.executable, "-c", code, *map(str, args)], env=env, **kwargs)

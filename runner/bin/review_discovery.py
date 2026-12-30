@@ -228,17 +228,13 @@ class Discovery:
             if self._pages[url] is not None:
                 manifests.setdefault(label, {}).update(self._pages[url])
         if self.store:
-            from review_store import read, digest
-
             for label in ["rsync"] if mode == "rsync" else LABELS:
                 target = (
                     ("page:" + self.config.get("endpoint", "review") + "/RsyncReviews/index.html")
                     if label == "rsync"
                     else self.destination(label)[0]
                 )
-                for pr, row in read(
-                    self.store.root / "membership" / (digest(target) + ".json"), {}
-                ).items():
+                for pr, row in self.store.pages.rows(target).items():
                     if row.get("removed"):
                         continue
                     bundle = (
@@ -611,7 +607,7 @@ class Discovery:
             self.unlisted = dict(page=page, ticket=ticket, prs=[])
             if (self.store and not missed and not getattr(self, "sweep_partial", False)
                     and owner(routing, mode) == "new"):
-                rows = read_json(self.store.root / "membership" / (digest(canonical(page)) + ".json"), {})
+                rows = self.store.pages.rows(page)
                 self.unlisted["prs"] = sorted(
                     pr for pr, row in rows.items()
                     if isinstance(row, dict) and not row.get("removed") and pr not in keys
@@ -648,8 +644,7 @@ class Discovery:
             wanted = [pr for pr in wanted if checked[pr]]
             if mode == "followup" and self.store and not getattr(self, "sweep_partial", False):
                 # found only by a comment of ours that is not a review
-                rows = read_json(self.store.root / "membership" / (digest(canonical(self.unlisted["page"]))
-                                                                  + ".json"), {})
+                rows = self.store.pages.rows(self.unlisted["page"])
                 self.unlisted["prs"] = sorted(set(self.unlisted["prs"]) | {
                     pr for pr, ok in checked.items()
                     if not ok and pr not in missed and isinstance(rows.get(pr), dict)

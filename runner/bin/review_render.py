@@ -8,7 +8,8 @@ import re
 from urllib.parse import unquote
 
 from review_lock import canonical
-from review_store import atomic, digest, read
+from review_pages import progress_rank
+from review_store import atomic, digest, over, read
 
 META = re.compile(rb'<meta name="apreview-digest" content="([0-9a-f]{64})">\n')
 SORT = """<script>
@@ -176,7 +177,30 @@ def comment_receipts(store, bundle):
             for intent in bundle["intents"] if intent["kind"] in ("comment", "note")]
 
 
-def row_view(row, bundle, claim, receipts, recorded):
+def progress_note(row, bundle, claim, over=False):
+    """How far a row's PR has got: as its claim says when there is one. The
+    page of an earlier day (over) says what was so then: a later claim of the
+    PR is no news of it."""
+    progress = row.get("progress")
+    if over and bundle:
+        # a row also says deferred when only a later look was put off
+        missed = claim and claim["status"] == "deferred" and claim["generation"] > bundle["generation"]
+        return "deferred" if missed and progress == "deferred" else "accepted"
+    if over:
+        return progress if progress_rank(progress) == 2 else "deferred"
+    if not claim:
+        return progress
+    return "accepted" if bundle and bundle["generation"] >= claim["generation"] else claim["status"]
+
+
+def row_ci(row, bundle):
+    """The CI last seen for a row, unless its review looked later."""
+    ci = row.get("ci")
+    reviewed = (bundle["inputs"].get("ci") or {}) if bundle else {}
+    return None if ci and (reviewed.get("at") or "") > (ci.get("at") or "") else ci
+
+
+def row_view(row, bundle, claim, receipts, recorded, over=False):
     """Everything a page shows that depends on one membership row: whether it
     is listed, the generation, CI state and the day it was seen, the progress
     note (decided by the claim when there is one), comment links or held
@@ -184,11 +208,8 @@ def row_view(row, bundle, claim, receipts, recorded):
     views render the same section."""
     if not row or row.get("removed"):
         return None
-    ci = row.get("ci") or {}
-    progress = row.get("progress")
-    if claim:
-        progress = "accepted" if bundle and bundle["generation"] >= claim["generation"] else claim["status"]
-    return [row.get("generation"), ci.get("state"), (ci.get("at") or "")[:10], progress,
+    ci = row_ci(row, bundle) or {}
+    return [row.get("generation"), ci.get("state"), (ci.get("at") or "")[:10], progress_note(row, bundle, claim, over),
             [[r.get("url"), r.get("manual_command")] for r in receipts],
             (recorded or {}).get(bundle["pr"]) if bundle and bundle.get("legacy") else None]
 
@@ -362,6 +383,7 @@ def verify(raw, expected=()):
 
 class Renderer:
     def __init__(self, store):
+        self.views = {}
         self.store = store
 
     def render(self, target, retained=None):
@@ -386,10 +408,9 @@ class Renderer:
         return "ArduPilot PR reviews"
 
     def body(self, target, retained=None):
-        rows = read(self.store.root / "membership" / (digest(target) + ".json"), {})
+        rows = {} if retained else self.store.pages.rows(target)
         bundles, annotations, pending = [], {}, []
-        # what each row put on this page, read once and used for both
-        self.views, shown_receipts = {}, {}
+        shown_receipts, self.views = {}, {}       # views: digests, as listing.view
         recorded = read(self.store.root / "legacy-facts.json", {})
         if retained:
             bundles = [retained]
@@ -402,18 +423,12 @@ class Renderer:
                 )
                 if bundle:
                     bundles.append(bundle)
-                progress = row.get("progress")
                 claim = self.store.claim(pr)
-                if claim:
-                    progress = (
-                        "accepted"
-                        if bundle and bundle["generation"] >= claim["generation"]
-                        else claim["status"]
-                    )
+                progress = progress_note(row, bundle, claim, over(target))
                 shown_receipts[pr] = comment_receipts(self.store, bundle)
-                self.views[pr] = row_view(row, bundle, claim, shown_receipts[pr], recorded)
+                self.views[pr] = digest(row_view(row, bundle, claim, shown_receipts[pr], recorded, over(target)))
                 annotation = ""
-                ci = row.get("ci")
+                ci = row_ci(row, bundle)
                 if ci and bundle:
                     previous = (bundle["inputs"].get("ci") or {}).get("state", "unknown")
                     if ci["state"] != previous and not bundle.get("legacy"):
@@ -459,7 +474,7 @@ class Renderer:
             verdicts.append(f.get("verdict"))
             key = i.get("manifest_key", str(i["number"]))
             label_pr = "#" + key if key.isdecimal() else key.replace("-", "#")
-            ci = rows.get(b["pr"], {}).get("ci") or i.get("ci") or {"state": "unknown"}
+            ci = row_ci(rows.get(b["pr"], {}), b) or i.get("ci") or {"state": "unknown"}
             url = f"https://github.com/{i['repository']}/pull/{i['number']}"
             rank = {"ACCEPT": 0, "COMMENT": 1, "REQUEST CHANGES": 2}.get(f.get("verdict"), 3)
             ci_rank = {"passing": 0, "pending": 1, "failing": 2}.get(ci["state"], 3)

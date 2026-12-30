@@ -2,12 +2,9 @@
 """Take a PR off a page it can never reach again.
 
 A page path that stopped existing (a renamed prefix, a missing rsync module)
-leaves its publish entries retrying until they exhaust their attempts, and the
-comment behind them waits forever because verification repairs the same
-intent. Delivery already treats a PR removed from a page as superseded; this
-writes that membership row and the superseded receipts delivery would have
-written, so rebuild never materializes the intents again and later
-generations do not inherit the page.
+is retried hourly for ever. This takes the PR off the page, and with none left
+on it the page is owed nothing. If the page is the PR's own report, the comment
+waiting for it is let go, by the receipt delivery would have written.
 """
 import argparse
 import time
@@ -31,9 +28,7 @@ if maintenance is None:
     raise SystemExit("maintenance in progress; try again later")
 busy = 0
 for pr in map(canonical, a.prs):
-    # The counter first: the drain orders PR before page, and the ticket
-    # only has to be newer than the row it replaces.
-    ticket = store.ticket()
+    ticket = store.ticket()             # before the PR and page, in lock order
     pr_lock = try_lock(store.locks, pr)
     if pr_lock is None:
         print(pr, "busy")
@@ -46,41 +41,13 @@ for pr in map(canonical, a.prs):
             busy += 1
             continue
         with page_lock:
-            rows = store._merge_membership(
-                page_lock, page, {pr: {"ticket": ticket, "removed": True, "unreachable": a.reason}}
-            )
-            entries = [entry for _, entry, _ in store.outbox()]
-            # A standalone publish may be the only one owed for changes to
-            # other rows of the page: it goes with the last PR to leave.
-            shown = any(not row.get("removed") for row in rows.values()) or any(
-                e and e["kind"] == "projection" and e.get("gate") == "page"
-                and e["pr"] != pr and canonical(e["target"]) == page
-                for e in entries
-            )
-            entries += [
-                dict(intent, pr=pr, generation=bundle["generation"])
-                for bundle in store.chain(pr)
-                for intent in bundle["intents"]
-            ]
-            done = set()
-            for entry in entries:
-                shared = entry and entry["kind"] == "publish" and entry.get("gate") == "page"
-                if (
-                    not entry
-                    or (shown if shared and not entry.get("landing") else entry["pr"] != pr)
-                    or entry["kind"] not in ("publish", "projection", "annotation")
-                    or canonical(entry["target"]) != page
-                    or entry["id"] in done
-                    or store.has_receipt(entry["id"])
-                    # another PR still to join the page
-                    or (entry["pr"] != pr and not store.settled(entry))
-                ):
-                    continue
-                store.receipt(
-                    entry, "superseded", reason=a.reason, retired_at=time.time(),
-                    last_error=entry.get("error"),
-                )
-                done.add(entry["id"])
-                print(entry["pr"], entry["kind"], entry["generation"], "superseded")
+            for _, error in store.pages.retire(page, pr, ticket, a.reason):
+                raise SystemExit("%s: %s" % (pr, error))
+        for bundle in store.chain(pr):
+            for intent in bundle["intents"]:
+                if intent.get("retained") and canonical(intent["target"]) == page and not store.has_receipt(intent["id"]):
+                    store.receipt(dict(intent, pr=pr, generation=bundle["generation"]), "superseded",
+                                  reason=a.reason, retired_at=time.time())
+                    print(pr, "report", bundle["generation"], "superseded")
     print(pr, "removed from", page)
 raise SystemExit(1 if busy else 0)

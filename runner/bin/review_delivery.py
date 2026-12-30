@@ -73,7 +73,7 @@ def run_external(*args, **kwargs):
         raise TimeoutError("external delivery deadline") from error
 
 
-# The run settings a delivery depends on: all that a queued page update carries.
+# The run settings a delivery depends on.
 SETTINGS = ("endpoints", "comment_accounts", "project_id", "frozen_inputs", "github_recordings",
             "github_mode", "github_accounts", "github_writes")
 
@@ -186,7 +186,7 @@ class Publication:
         render equal to an upload that is still the latest publication of the
         page proves that upload shows the store's current state. Local only."""
         directory = self.store.root / "pages" / digest(entry["target"])
-        return dict(page_digest=verify(self.render(entry))["page_digest"],
+        return dict(page_digest=verify(self.render(entry))["page_digest"], views=self.renderer.views,
                     revision=read(directory / "revision.json", 0),
                     epoch=read(directory / "epoch.json", 0))
 
@@ -241,21 +241,13 @@ class Publication:
             # routes saved only for a page that was really uploaded
             atomic(*self.renderer.pending)
         dated = re.fullmatch(r"DevCallReviews/(\d{4}[-_]\d{2}[-_]\d{2})/([^/]+)/devcall_pr_reviews.html", path)
-        rows = read(self.store.root / "membership" / (digest(target) + ".json"), {})
-        removed = (
-            isinstance(entry["generation"], int)
-            and not entry.get("retained")
-            and rows.get(entry["pr"], {}).get("removed")
-        )
         result = dict(
-            state="superseded" if removed else "published",
+            state="published",
             **served,
             revision=revision,
             anchors=re.findall(r'<section id="([^"]+)"', raw.decode()),
             url=self.url(target),
             epoch=epoch,
-            # what each row put on the page this upload served
-            views=None if landing or entry.get("retained") else self.renderer.views,
         )
         if dated:
             # this label's entry in its date's landing index
@@ -263,6 +255,8 @@ class Publication:
                    / (dated[2] + ".json"),
                    dict(target=canonical(target), state=result["state"], revision=revision,
                         anchors=result["anchors"]))
+        if not entry.get("retained") and not landing:
+            result["views"] = self.renderer.views
         if not entry.get("retained"):
             # the page as last confirmed uploaded (fetched back when sampled):
             # a later publish whose fresh render has these bytes, with no
@@ -570,6 +564,9 @@ class Board:
 
 
 class Delivery:
+    # seconds between uploads of one page: a sweep changes it with every PR
+    PAGE_EVERY = 60
+
     def __init__(self, store, github, config):
         self.store, self.gh, self.config = store, github, config
         self.publication = Publication(store, config)
@@ -649,7 +646,7 @@ class Delivery:
             # a quality pilot's work: never published, posted or synced,
             # whichever process is draining it
             raise OSError("frozen inputs: no outward delivery")
-        if entry["kind"] in ("publish", "annotation"):
+        if entry["kind"] == "publish":
             return self.publication.deliver(entry, deadline)
         if entry["kind"] in ("comment", "note"):
             return self.posting.deliver(entry, deadline)
@@ -658,13 +655,6 @@ class Delivery:
         if entry["kind"] == "board":
             return self.board.deliver(entry, deadline)
         raise OSError("unknown delivery kind")
-
-    def destination_of(self, entry):
-        selected = self.selected(entry)
-        if selected is not self:
-            return getattr(selected, "destination_of", lambda e: None)(entry)
-        return (self.publication.destination(entry["target"])
-                if entry["kind"] in ("publish", "annotation") else None)
 
     def confirmed(self, entry):
         selected = self.selected(entry)

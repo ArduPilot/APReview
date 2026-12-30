@@ -19,7 +19,7 @@ from review_guardian import identity
 from review_handoff import cutover, handoff, import_manifest, pending, refresh_mirror
 from review_lock import try_lock
 from review_routing import DEFAULT, candidates, load, route, validate
-from review_store import Store, atomic, digest, read
+from review_store import Store, atomic, bundle_digest, digest, read
 import repos
 
 
@@ -368,7 +368,7 @@ class Integration(unittest.TestCase):
                             "page:review/DevCallReviews/DevCallEU/devcall_pr_reviews.html":
                                 {"pr:ardupilot/ardupilot#1"},
                             "page:review/UserReviews/person.html": {"pr:ardupilot/ardupilot_wiki#3"}}.items():
-            rows = read(self.data / "membership" / (digest(target) + ".json"))
+            rows = self.store.pages.rows(target)
             self.assertEqual({pr for pr, row in rows.items() if not row["removed"]}, prs)
             self.assertTrue(all(row["generation"] == 0 for row in rows.values()))
         # the imported section renders without its old wrapper, under the new anchor
@@ -426,7 +426,7 @@ class Integration(unittest.TestCase):
         self.assertIn("Original review", bundle["results"]["reconciliation"]["section_md"])
         self.assertNotIn("rsync#1", (mirror / "UserReviews/person.html").read_text())
         self.assertIn('id="pr2"', (mirror / "UserReviews/person.html").read_text())
-        member = read(self.data / "membership" / (digest("page:review/RsyncReviews/index.html") + ".json"))
+        member = self.store.pages.rows("page:review/RsyncReviews/index.html")
         self.assertIn("pr:rsyncproject/rsync#1", member)
         handoff(self.site, self.data, "RsyncProject/rsync", "old", mirror, dry=True)
         self.assertEqual(load(self.site)["repositories"], ["rsyncproject/rsync"])
@@ -496,13 +496,10 @@ class Integration(unittest.TestCase):
             handoff(self.site, self.data, "RsyncProject/rsync", "new", mirror, wait=1)
         self.assertEqual(load(self.site), DEFAULT)
 
-    def test_handoff_fences_unmaterialized_page_journals(self):
+    def test_handoff_waits_for_owed_pages(self):
         mirror = self.mirror()
-        self.store.journal("old-run", "discovery", "pr:rsyncproject/rsync#1",
-                           [dict(kind="publish", target="page:review/RsyncReviews/index.html", gate="page")])
-        # the controller died between the journal and its fan-out
-        for path in (self.data / "outbox").glob("*.json"):
-            path.unlink()
+        self.store.pages.observe([("page:review/RsyncReviews/index.html", "pr:rsyncproject/rsync#1",
+                                   dict(ticket=1, removed=False), {"endpoints": {}})])
         with self.assertRaisesRegex(TimeoutError, "delivery debts"):
             handoff(self.site, self.data, "RsyncProject/rsync", "old", mirror, wait=.1)
         self.assertEqual(load(self.site), DEFAULT)
@@ -512,7 +509,12 @@ class Integration(unittest.TestCase):
         import_manifest(self.store, "rsyncproject/rsync",
                         {"pr:rsyncproject/rsync#1": dict(head="aaaaaaaaaa", section='<section id="pr1">old</section>')},
                         "page:review/RsyncReviews/index.html", {})
-        next((self.data / "receipts").glob("*.json")).unlink()
+        # accepted, and its deliveries not yet queued
+        directory = self.store.pr_dir("pr:rsyncproject/rsync#1")
+        bundle = read(directory / "generations/0/bundle.json")
+        bundle["intents"] = [dict(id="x", kind="publish", target="page:review/r/index.html", retained=True)]
+        atomic(directory / "generations/0/bundle.json", bundle)
+        atomic(directory / "current", dict(generation=0, digest=bundle_digest(directory / "generations/0")))
         self.assertFalse(list((self.data / "outbox").glob("*.json")))
         with self.assertRaisesRegex(TimeoutError, "delivery debts"):
             handoff(self.site, self.data, "RsyncProject/rsync", "old", mirror, wait=.1)

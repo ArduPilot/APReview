@@ -1,7 +1,7 @@
 """Promotion is the commit point; indices can always be rebuilt from its chain."""
 import hashlib
 import copy
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 import fcntl
 import json
 import os
@@ -16,6 +16,7 @@ import review_metrics
 import uuid
 
 from review_lock import acquire, canonical, region, try_lock
+from review_pages import Pages, listing
 from review_schema import FILES, IDENTITY, evidence_paths, read_result, submodules_missing
 
 
@@ -60,25 +61,6 @@ def atomic(path, value, crash=lambda point: None, prefix="record", *, encode=enc
     crash(prefix + "_rename")
     fsync_dir(path.parent)
     crash(prefix + "_fsync")
-
-
-def create_once(path, value):
-    """Write path only if it does not exist yet, never replacing anything."""
-    path = Path(path)
-    mkdir(path.parent)
-    temp = path.with_name("." + path.name + "." + uuid.uuid4().hex)
-    with open(temp, "xb") as stream:
-        stream.write(encoded(value))
-        stream.flush()
-        os.fsync(stream.fileno())
-    try:
-        os.link(temp, path)
-        fsync_dir(path.parent)
-        return True
-    except FileExistsError:
-        return False
-    finally:
-        os.unlink(temp)
 
 
 def read(path, default=None):
@@ -168,28 +150,16 @@ def frozen(target, date):
     return m[4] == "AIReview" and day.weekday() not in CALLS.values()
 
 
-def run_date(claim):
-    """The date of the run a claim was made in, if it records one."""
-    configuration = (claim.get("inputs") or {}).get("configuration") or {}
-    return configuration.get("date") if isinstance(configuration, dict) else None
+def over(page):
+    """A page of an earlier day, or run: it keeps the reviews it has."""
+    import datetime
+    return frozen(page, datetime.date.today().isoformat())
 
 
 def delivery_id(pr, generation, kind, target):
     if target.startswith(("page:", "pr:", "account:")):
         target = canonical(target)
     return digest(["delivery-v1", canonical(pr), generation, kind, target])
-
-
-def progress_rank(progress):
-    """Order of the steps of one observation: discovery, then reuse or a
-    refresh, then the outcome."""
-    if progress is None:
-        return -1
-    if progress == "discovery":
-        return 0
-    if progress == "reuse" or str(progress).startswith("refresh-"):
-        return 1
-    return 2
 
 
 def bundle_digest(path):
@@ -204,9 +174,10 @@ class Store:
     def __init__(self, root, crash=lambda point: None):
         self.root = Path(root)
         self.crash = crash
-        for name in ("results", "outbox", "receipts", "membership", "operations", "owners", "runs"):
+        for name in ("results", "outbox", "receipts", "owners", "runs"):
             mkdir(self.root / name)
         self.locks = self.root / "locks"
+        self.pages = Pages(self)
 
     def pr_dir(self, pr):
         repo, number = canonical(pr)[3:].split("#")
@@ -447,77 +418,16 @@ class Store:
             raise ValueError("selected reconciliation coverage")
         return results
 
-    def inherited(self, pr, generation, intents, date=None):
-        """The earlier generations' page intents this one carries forward:
-        retained destinations, unless an operator retired the page. Their
-        dependencies are rewritten as the supervisor builds new ones: a wait
-        on an older generation's projection of the same page becomes a wait
-        on this generation's, and a wait that can never settle (an old
-        observation never journalled) is dropped, or it would hold the
-        intent, and the comment behind it, generation after generation.
-        Frozen pages are not carried."""
-        seen = {(x["kind"], x["target"]) for x in intents}
-        unreachable, carried = set(), []
-        chain = list(self.chain(pr))
-        for old in chain:
-            for intent in old["intents"]:
-                identity = intent["kind"], intent["target"]
-                if identity in seen or intent.get("retained") or intent["kind"] not in ("publish", "projection", "annotation"):
-                    continue
-                if frozen(intent["target"], date):
-                    continue
-                if intent["target"] not in unreachable:
-                    rows = read(self.root / "membership" / (digest(canonical(intent["target"])) + ".json"), {})
-                    if rows.get(pr, {}).get("unreachable"):
-                        unreachable.add(intent["target"])
-                if intent["target"] not in unreachable:
-                    item = copy.deepcopy({k: v for k, v in intent.items() if k != "id"})
-                    if item["kind"] == "projection" and pr in item.get("patches", {}):
-                        item["patches"][pr]["generation"] = generation
-                    carried.append(item)
-                    seen.add(identity)
-        projected = {canonical(x["target"]) for x in list(intents) + carried if x["kind"] == "projection"}
-        recorded = {i.get("id") for b in chain for i in b["intents"]}     # rebuild remakes these
-        generations = [b["generation"] for b in chain]
-        for item in carried:
-            if "dependencies" not in item:
-                continue
-            target = canonical(item["target"])
-            older = {delivery_id(pr, g, "projection", target) for g in generations}
-            kept = []
-            for dep in item["dependencies"]:
-                if dep in older and target in projected and item["kind"] != "projection":
-                    dep = delivery_id(pr, generation, "projection", target)
-                elif dep not in recorded and not self.may_settle(dep):
-                    continue
-                if dep not in kept:
-                    kept.append(dep)
-            item["dependencies"] = kept
-        return carried
-
-    def may_settle(self, dep):
-        """A dependency that is settled, queued, or journalled to be."""
-        if self.has_receipt(dep) or (self.root / "outbox" / (dep + ".json")).exists():
-            return True
-        for path in (self.root / "operations").glob("*.json"):
-            try:
-                if any(isinstance(i, dict) and i.get("id") == dep for i in read(path).get("intents", [])):
-                    return True
-            except Exception:
-                return True             # cannot tell: keep it
-        return False
-
     def accept(self, lock, pr, claim, intents):
         self.gate(lock, pr)
         active = self.claim(pr)
         if active != claim or claim["status"] != "active":
             raise ValueError("fenced acceptance")
         results = self.selected(pr, claim)
-        # Persist the complete transaction recipe before any bundle writes,
-        # inherited intents included: recovery replays exactly this, never a
-        # recomputation from state that may have moved since.
-        claim = dict(claim, prepared=list(intents) + self.inherited(pr, claim["generation"], intents,
-                                                                    run_date(claim)))
+        # Persist the complete transaction recipe before any bundle writes:
+        # recovery replays exactly this, never a recomputation from state
+        # that may have moved since.
+        claim = dict(claim, prepared=list(intents))
         self.save_claim(lock, pr, claim)
         self.crash("prepared")
         return self._promote(lock, pr, claim, results)
@@ -526,36 +436,22 @@ class Store:
         generation = claim["generation"]
         current = self.current(pr)
         if current and current["generation"] >= generation:
+            self.bundle(pr, current)        # raises on a damaged one
             return current
-        intents = copy.deepcopy(claim["prepared"])
-        # Retain mutable destinations even if an old fan-out never reached the
-        # index, except a page an operator retired as unreachable, or frozen.
-        seen = {(x["kind"], x["target"]) for x in intents}
-        unreachable = set()
-        for old in self.chain(pr):
-            for intent in old["intents"]:
-                identity = intent["kind"], intent["target"]
-                if identity in seen or intent.get("retained") or intent["kind"] not in ("publish", "projection", "annotation"):
-                    continue
-                if frozen(intent["target"], run_date(claim)):
-                    continue
-                if intent["target"] not in unreachable:
-                    rows = read(self.root / "membership" / (digest(canonical(intent["target"])) + ".json"), {})
-                    if rows.get(pr, {}).get("unreachable"):
-                        unreachable.add(intent["target"])
-                if intent["target"] not in unreachable:
-                    inherited = copy.deepcopy({k: v for k, v in intent.items() if k != "id"})
-                    if inherited["kind"] == "projection" and pr in inherited.get("patches", {}):
-                        inherited["patches"][pr]["generation"] = generation
-                    intents.append(inherited)
-                    seen.add(identity)
+        # a claim prepared before state.db has page intents too
+        intents, gone = [], set()
+        for intent in copy.deepcopy(claim["prepared"]):
+            if listing(intent):
+                gone.add(delivery_id(pr, generation, intent["kind"], intent["target"]))
+            else:
+                intents.append(intent)
         for intent in intents:
             intent["id"] = delivery_id(pr, generation, intent["kind"], intent["target"])
         publications = [intent["id"] for intent in intents
-                        if intent["kind"] == "publish" and not intent.get("landing")]
+                        if intent["kind"] == "publish"]
         for intent in intents:
             if intent["kind"] in ("comment", "note") and "dependencies" in intent:
-                intent["dependencies"] = list(dict.fromkeys(intent.get("dependencies", []) + publications))
+                intent["dependencies"] = [d for d in dict.fromkeys(intent["dependencies"] + publications) if d not in gone]
         bundle = {"schema": 1, "pr": canonical(pr), "generation": generation,
                   "run": claim["run"], "request": claim["request"], "inputs": claim["inputs"],
                   "selected": claim["selected"],
@@ -587,8 +483,12 @@ class Store:
             self.crash("bundle_directory_rename")
             fsync_dir(parent)
             self.crash("bundle_directory_fsync")
-        elif read(dest / "bundle.json") != bundle:
-            raise ValueError("generation already contains different bundle")
+        else:
+            old = read(dest / "bundle.json")
+            if gone:                    # renamed by the old code, its page intents in it
+                bundle["intents"] = old["intents"]
+            if old != bundle:
+                raise ValueError("generation already contains different bundle")
         if self.claim(pr) != claim:
             raise ValueError("claim changed before promotion")
         self.crash("claim_checked")
@@ -697,10 +597,8 @@ class Store:
                 pass
         return len(batch)
 
-    # A publish result carries the whole page's sections, anchors and row
-    # views: used by the upload itself, kept in confirmed.json, membership and
-    # the landing index, never read back from a receipt. Storing them made the
-    # ledger grow with every page.
+    # A publish result carries the whole page's sections and anchors: used by
+    # the upload itself, never read back from a receipt. Old ones had more.
     PAGE_COPY = ("sections", "views", "consumed", "anchors")
 
     def receipt_record(self, entry, state, **details):
@@ -712,34 +610,33 @@ class Store:
         atomic(self.root / "receipts" / (entry["id"] + ".json"), self.receipt_record(entry, state, **details),
                self.crash, "receipt")
         self.forget(entry)
+        if entry["kind"] in ("comment", "note"):
+            # its link, or the command to post it, is on every page listing the PR
+            self.refresh(entry["pr"])
+
+    def refresh(self, pr):
+        try:
+            self.pages.refresh(pr)
+        except Exception as error:      # the next sweep or recovery sees it
+            print("pages listing %s not refreshed: %s" % (pr, str(error)[:200]), file=sys.stderr)
 
     def forget(self, entry):
         # an entry a crash brings back has its receipt, and is dropped again
         unlink(self.root / "outbox" / (entry["id"] + ".json"), sync=False)
         self.crash("outbox_removed")
 
-    def receipts(self, records):
-        """Receipt many entries with one durable write, straight to the ledger:
-        a file each is several flushes each, and where a flush takes a fifth
-        of a second a busy hour's page updates could not be receipted in an
-        hour. All are receipted, or none."""
-        import sqlite3
-        try:
-            db = self.ledger()
-        except sqlite3.Error as error:
-            raise OSError("receipt ledger: %s" % error) from error
-        now = time.time()
-        self._commit_receipts(db, [(r["id"], encoded(r).decode(), None, now) for r in records])
-        self.crash("receipts_committed")
-        for record in records:
-            self.forget(record)
-
     def rebuild(self, lock, pr):
         self.gate(lock, pr)
         current = self.current(pr)
         for bundle in self.chain(pr):
+            pages = {intent["id"] for intent in bundle["intents"] if listing(intent)}
             for intent in bundle["intents"]:
+                if intent["id"] in pages:
+                    continue
+                if pages.intersection(intent.get("dependencies", [])):
+                    intent = dict(intent, dependencies=[d for d in intent["dependencies"] if d not in pages])
                 self.materialize(pr, bundle["generation"], intent, current["generation"])
+        self.refresh(pr)
 
     def materialize(self, pr, generation, intent, current):
         ident = intent["id"]
@@ -828,118 +725,8 @@ class Store:
         for name in cache.keys() - seen:
             del cache[name]
 
-    def merge_membership(self, page, patches, deadline=None):
-        lock = acquire(self.locks, page, deadline or time.monotonic() + 5)
-        if lock is None:
-            raise TimeoutError("membership busy")
-        with lock:
-            return self._merge_membership(lock, page, patches)
-
-    def _merge_membership(self, lock, page, patches, write=True, rows=None):
-        """Merge patches into a page's membership, or into rows already worked
-        out from it under this lock. With write false, return what the rows
-        would become and change nothing."""
-        if lock.closed or lock.region != region(page):
-            raise RuntimeError("membership page ownership required")
-        path = self.root / "membership" / (digest(canonical(page)) + ".json")
-        rows = read(path, {}) if rows is None else dict(rows)
-        for pr, patch in patches.items():
-            old = rows.get(pr, {"ticket": -1, "removed": True})
-            row = dict(old)
-            if "ticket" in patch and patch["ticket"] > old["ticket"]:
-                row.update(ticket=patch["ticket"], removed=patch["removed"])
-                row.pop("candidate", None)
-                for field in ("ci", "progress", "unreachable"):
-                    if field in patch:
-                        row[field] = patch[field]
-                if "progress" in patch:
-                    row["step"] = progress_rank(patch["progress"])
-                    # rediscovery learns nothing about the review: a listed
-                    # row keeps showing its last outcome until the next one
-                    if (patch["progress"] == "discovery" and not old.get("removed")
-                            and progress_rank(old.get("progress")) > 0):
-                        row["progress"] = old["progress"]
-                else:
-                    row.pop("step", None)
-                current = self.current(pr)
-                if not row["removed"] and current:
-                    row["generation"] = max(row.get("generation", 0), current["generation"])
-            elif ("ticket" in patch and patch["ticket"] == old["ticket"] and "progress" in patch
-                  and progress_rank(patch["progress"]) > old.get("step", progress_rank(old.get("progress")))):
-                # the same observation, a later step of it (discovery, then
-                # its outcome), in whichever order the two are merged; step
-                # is how far this ticket got, whatever progress it still shows
-                row.update(progress=patch["progress"], step=progress_rank(patch["progress"]))
-            if "generation" in patch and not row["removed"]:
-                generation = patch["generation"]
-                accepted = {b["generation"] for b in self.chain(pr)}
-                if generation not in accepted:
-                    raise ValueError("membership before promotion")
-                if generation >= row.get("generation", 0):
-                    row["generation"] = generation
-            rows[pr] = row
-        if write:
-            atomic(path, rows, self.crash, "membership")
-        return rows
-
-    def record_published(self, lock, page, result, destination):
-        """Store, on each row, what the page served by this verified upload
-        shows for it and where: a controller suppresses an observation only
-        when the page would show exactly that. Caller holds the page."""
-        views = result.get("views")
-        if views is None or lock is None or lock.closed or lock.region != region(page):
-            return
-        path = self.root / "membership" / (digest(canonical(page)) + ".json")
-        rows = read(path)
-        if not rows:
-            return
-        for pr, row in rows.items():
-            if not isinstance(row, dict):
-                continue
-            # the epoch names the upload; any later one, of any kind and even
-            # one that died, moves it and makes this record stale
-            row["published"] = {"view": views.get(pr), "destination": destination,
-                                "epoch": result.get("epoch")}
-        atomic(path, rows, self.crash, "membership")
-
-    def write_membership(self, lock, page, rows):
-        """Write rows worked out under this same page lock (a dry merge)."""
-        if lock.closed or lock.region != region(page):
-            raise RuntimeError("membership page ownership required")
-        atomic(self.root / "membership" / (digest(canonical(page)) + ".json"), rows, self.crash, "membership")
-
-    def journal(self, run, phase, pr, intents):
-        if any(x["kind"] not in ("publish", "projection") or x.get("gate") != "page" or
-               not x["target"].startswith("page:") for x in intents):
-            raise ValueError("operation journals contain only standalone page intents")
-        ident = digest([run, phase, canonical(pr)])
-        path = self.root / "operations" / (ident + ".json")
-        operation = {"id": ident, "pr": canonical(pr), "intents": [dict(x, id=delivery_id(pr, ident, x["kind"], x["target"])) for x in intents]}
-        lock = acquire(self.locks, "page:operations/" + ident, time.monotonic() + 5)
-        if lock is None:
-            raise TimeoutError("operation busy")
-        with lock:
-            old = read(path)
-            if old and old != operation:
-                raise ValueError("operation identity reused")
-            if not old:
-                atomic(path, operation, self.crash, "operation")
-        # Fan out now where the page is free. Recovery is only the fallback
-        # for a controller that dies here: left to it alone, a new journal
-        # waited behind thousands of old ones for its outbox entries.
-        for intent in operation["intents"]:
-            try:
-                page = try_lock(self.locks, intent["target"])
-            except RuntimeError:
-                page = None
-            if page:
-                with page:
-                    self.materialize(operation["pr"], ident, intent, ident)
-        return ident
-
     def snapshot(self):
-        return ([str(p) for p in sorted((self.root / "results").glob("*/*/*/claim.json"))] +
-                [str(p) for p in sorted((self.root / "operations").glob("*.json"))])
+        return [str(p) for p in sorted((self.root / "results").glob("*/*/*/claim.json"))]
 
     def recover(self, snapshot=None, limit=100, seconds=60):
         deadline = time.monotonic() + seconds
@@ -965,23 +752,8 @@ class Store:
         return pending
 
     def _recover_one(self, path, deadline, pending, recovered):
-        if path.parent == self.root / "operations":
-            operation = read(path)
-            if not operation:
-                return
-            if all(self.has_receipt(i["id"]) for i in operation["intents"]):
-                # finished: its receipts are the record; keep the walk short
-                unlink(path, sync=False)
-                return
-            for intent in operation["intents"]:
-                if time.monotonic() >= deadline:
-                    pending.insert(0, str(path))
-                    break
-                lock = try_lock(self.locks, intent["target"])
-                if lock:
-                    with lock:
-                        self.materialize(operation["pr"], operation["id"], intent, operation["id"])
-            return
+        if path.name != "claim.json":
+            return                      # a cursor from before state.db
         repo = path.parent.parent.parent.name + "/" + path.parent.parent.name
         pr = "pr:%s#%s" % (repo, path.parent.name)
         # A PR whose claim and current pointer have not changed since it
@@ -1032,20 +804,18 @@ class Store:
         atomic(path, pending or None)
         return pending
 
-    # Dependencies first, so a bounded pass over a large outbox is not a
-    # window of publishes all waiting on projections outside it.
-    KIND_ORDER = {"projection": 0, "publish": 1, "comment": 2, "note": 2, "annotation": 3, "deprecate": 3, "board": 4}
-    # Deliveries that redo the whole effect from current state (a page
+    # Dependencies first, so a bounded pass is not a window of entries all
+    # waiting on others outside it.
+    KIND_ORDER = {"publish": 1, "comment": 2, "note": 2, "deprecate": 3, "board": 4}
+    # Deliveries that redo the whole effect from current state (a report
     # re-rendered and replaced, a board row re-read and verified) retry
     # hourly without end, so a remote outage clears by itself. GitHub writes
     # stop after five failures for a human: reconciliation also parks an
     # ambiguous comment there (duplicate marker, changed body).
-    RETRY_WITHOUT_END = frozenset({"publish", "annotation", "board"})
+    RETRY_WITHOUT_END = frozenset({"publish", "board"})
 
     @classmethod
     def given_up(cls, entry):
-        if entry.get("kind") == "projection" and entry.get("gate") == "page":
-            return False                # local, and its page's publish waits on it
         return entry.get("failures", 0) >= 5 and entry.get("kind") not in cls.RETRY_WITHOUT_END
 
     def delivery_snapshot(self, limit=100):
@@ -1053,24 +823,12 @@ class Store:
         # an entry that is unreadable or malformed is reported and left as it
         # is, never allowed to stop the selection of every other entry
         entries = []
-        # pages whose membership merge failed unexpectedly: their other
-        # publishes would go out without that PR, so they wait with it
-        self.held_pages = set()
         for p, x, error in self.outbox():
             if error:
                 print("drain: unreadable outbox entry %s: %s" % (p.name, error), file=sys.stderr)
                 continue
             if x is None:
                 continue
-            if isinstance(x, dict) and x.get("kind") == "projection" and x.get("quarantined"):
-                try:
-                    if x.get("id") == p.stem and self.has_receipt(p.stem):
-                        unlink(p, sync=False)       # settled; a crash brought its file back
-                        continue
-                except OSError:
-                    pass
-                self.held_pages.add(self.page_of(x))
-            gate = x.get("gate", "pr") if isinstance(x, dict) else None
             if not (isinstance(x, dict) and x.get("id") == p.stem and isinstance(x.get("kind"), str)
                     and isinstance(x.get("next_attempt", 0), (int, float))
                     and isinstance(x.get("failures", 0), int)
@@ -1078,8 +836,7 @@ class Store:
                     and all(isinstance(d, str) for d in x.get("dependencies", []))
                     # the key its lock is taken on must exist, or it could
                     # never even be quarantined and would block every pass
-                    and self.valid_key(x.get("target" if gate == "page" else "pr"))
-                    and x.get("target" if gate == "page" else "pr", "").startswith("page:" if gate == "page" else "pr:")):
+                    and self.valid_key(x.get("pr")) and x["pr"].startswith("pr:")):
                 print("drain: malformed outbox entry %s" % p.name, file=sys.stderr)
                 review_metrics.count("local", "malformed outbox entry")
                 continue
@@ -1120,42 +877,20 @@ class Store:
         # Entries whose dependencies are already settled come first, then those
         # ready only through a queued dependency: a batch cut at the limit
         # never holds dependents while what they wait on is left outside.
-        # Among the settled, a review's own deliveries go before standalone
-        # page updates, and of those one per page and kind goes before the
-        # rest, which it usually settles with it: however many page updates
-        # are owed, no comment and no other page waits behind them. The two
-        # alternate, so neither fills a batch with entries it cannot settle.
-        first, places = set(), {}
-        def rank(x):
-            try:
-                waits = any(d not in receipted for d in x.get("dependencies", []))
-            except Exception:
-                waits = True
-            repeat = False
-            page = x.get("gate", "pr") == "page"
-            if page:
-                key = (self.page_of(x), x["kind"], waits)
-                repeat = key in first
-                first.add(key)
-            group = 2 * repeat + waits
-            place = places[group, page] = places.get((group, page), 0) + 1
-            return group, place, page
+        def waits(x):
+            return any(d not in receipted for d in x.get("dependencies", []))
         # a comment behind one of its PR's still in flight is not ready: a
         # hundred of them, chosen first every pass, would stop every delivery
         flying = {}
         for x in snapshot:
-            if (x["kind"] in ("comment", "note") and x.get("gate", "pr") == "pr" and x.get("state") in ("sending", "uncertain")
+            if (x["kind"] in ("comment", "note") and x.get("state") in ("sending", "uncertain")
                     and isinstance(x.get("generation"), int)):
                 flying[x["pr"]] = min(x["generation"], flying.get(x["pr"], x["generation"]))
         def behind(x):
-            return (x["kind"] in ("comment", "note") and x.get("gate", "pr") == "pr" and x["pr"] in flying
+            return (x["kind"] in ("comment", "note") and x["pr"] in flying
                     and isinstance(x.get("generation"), int) and x["generation"] > flying[x["pr"]])
-        # nor is what drain() will pass over while its page waits for a repair
-        def on_held_page(x):
-            return (x.get("gate") == "page" and x["kind"] != "projection"
-                    and self.page_of(x) in self.held_pages)
-        chosen = [x for x in snapshot if ready(x) and not behind(x) and not on_held_page(x)]
-        chosen.sort(key=rank)
+        chosen = [x for x in snapshot if ready(x) and not behind(x)]
+        chosen.sort(key=waits)
         return chosen[:limit]
 
     SETTLED = ("published", "posted", "not_applicable", "synced", "held", "superseded")
@@ -1167,247 +902,53 @@ class Store:
         except ValueError:
             return False
 
-    def _coalesce(self, entry, result, adapter, deadline=None, lock=None):
-        """One publish of a page satisfies every other owed publish of it that
-        was ready before the page was rendered again here, when that render
-        is byte for byte what was uploaded: the upload then shows everything
-        those entries wait on. Caller holds the page region."""
-        if deadline and time.monotonic() >= deadline:
-            return
-        batch = self.page_batch(entry, adapter, deadline)
-        # the batch is frozen before the render, so it can only have seen
-        # their dependencies; anything settling later waits its own turn
-        if deadline and time.monotonic() >= deadline:
-            return
-        if not batch or not self.current_matches(adapter, entry, result):
-            return
-        self.settle_batch(batch, result, adapter, deadline, lock)
-
-    def page_batch(self, entry, adapter, deadline=None):
-        """The other owed whole publishes of entry's page to the same place
-        whose dependencies have settled, as far as the scan gets by
-        deadline. Caller holds the page region."""
-        batch = []
-        for path, other in self.page_entries(entry, "publish", deadline):
-            try:
-                if other.get("retained"):
-                    continue
-                whole = read(path)
-                if not isinstance(whole, dict) or not self.same_destination(adapter, entry, whole):
-                    continue
-                if self.has_receipt(other["id"]):
-                    unlink(path)
-                    continue
-                # shaped as the drain's own selection requires
-                if isinstance(other.get("dependencies", []), list) and self.settled(other):
-                    batch.append(other)
-            except Exception:
-                continue                # another entry's trouble is not this one's
-        return batch
-
-    def page_entries(self, entry, kind, deadline=None):
-        """(path, entry as outbox() gives it) for the other standalone entries
-        of this kind for entry's page, as far as the scan gets by deadline.
-        Caller holds the page region."""
-        target = canonical(entry["target"])
-        for path, other, _ in self.outbox():
-            if deadline and time.monotonic() >= deadline:
-                return
-            # a receipt removes the outbox file its id names
-            if (isinstance(other, dict) and other.get("id") == path.stem and other["id"] != entry["id"]
-                    and other.get("kind") == kind and other.get("gate") == "page"
-                    and self.page_of(other) == target):
-                yield path, other
-
-    # the most entries settled by one write
-    FOLD = 500
-
-    def fold_projections(self, lock, entry):
-        """Merge a standalone projection, and the page's oldest others that are
-        ready, with one write of its membership. In the order observed: a
-        row's outcome survives a later rediscovery only if merged before it.
-        Returns the entries merged. Caller holds the page."""
-        page, waiting = self.page_of(entry), [(None, entry)]
-        for path, other in self.page_entries(entry, "projection", time.monotonic() + self.BATCH_SECONDS):
-            if isinstance(other.get("next_attempt", 0), (int, float)) and other.get("next_attempt", 0) <= time.time():
-                waiting.append((path, other))
-        # the oldest, even if that leaves entry itself for a later fold
-        waiting.sort(key=lambda x: (x[1].get("created", 0), x[1]["id"]))
-        found, stop = [], time.monotonic() + self.BATCH_SECONDS
-        for path, other in waiting[:self.FOLD]:
-            if found and time.monotonic() >= stop:
-                break
-            if other is entry:
-                found.append(entry)
-                continue
-            try:
-                if self.has_receipt(other["id"]) or not self.settled(other):
-                    continue
-                whole = read(path)
-            except (OSError, ValueError):
-                self.held_pages.add(page)       # no publish goes out without it
-                continue
-            except Exception:
-                continue                        # malformed: never selected either
-            if isinstance(whole, dict):
-                found.append(dict(other, patches=whole.get("patches")))
-        found = found or [entry]
-        def observed(x):
-            try:
-                return min(patch.get("ticket", -1) for patch in x["patches"].values())
-            except Exception:
-                return -1
-        rows, folded = None, []
-        for other in sorted(found, key=observed):
-            try:
-                rows = self._merge_membership(lock, entry["target"], other["patches"], write=False, rows=rows)
-            except Exception as error:
-                self.quarantine(other, error, lock)
-                self.held_pages.add(page)
-            else:
-                folded.append(other)
-        if folded:
-            self.write_membership(lock, entry["target"], rows)
-        return folded
-
-    def settle_batch(self, batch, result, adapter, deadline, lock, metric=None):
-        """Settle a batch a render made after its freezing proved shown. A
-        failure leaves the rest owed; it is not the settled entry's. The
-        settled entry has recorded the upload on the page's rows already."""
-        rows = read(self.root / "membership" / (digest(canonical(batch[0]["target"])) + ".json"), {}) if batch else {}
-        for start in range(0, len(batch), self.FOLD):
-            if deadline and time.monotonic() >= deadline:
-                return
-            part = batch[start:start + self.FOLD]
-            try:
-                self.receipts([self.receipt_record(other, **dict(result, state=self.settled_state(other, rows)))
-                               for other in part])
-            except Exception:
-                # they are retried in their own turn
-                review_metrics.count("local", "batch settle failed")
-                return
-            if metric:
-                review_metrics.count("local", metric, n=len(part))
-
-    @staticmethod
-    def destination(adapter, entry):
-        where = getattr(adapter, "destination_of", None)
-        return where(entry) if where else None
-
-    @staticmethod
-    def same_destination(adapter, entry, other):
-        """Entries carry their own frozen endpoint configuration; an upload
-        settles another entry only if both go to the same place."""
-        where = getattr(adapter, "destination_of", None)
-        return where is None or where(entry) == where(other)
-
-    @staticmethod
-    def settled_state(entry, rows):
-        removed = (isinstance(entry["generation"], int) and not entry.get("retained")
-                   and rows.get(entry["pr"], {}).get("removed"))
-        return "superseded" if removed else "published"
-
-    def settle_from(self, entry, result, lock=None, destination=None):
-        """Receipt entry from another upload of its page, with its own state:
-        superseded when its PR has left the page, as delivery decides it."""
-        rows = read(self.root / "membership" / (digest(canonical(entry["target"])) + ".json"), {})
-        self.record_published(lock, entry["target"], result, destination)
-        self.receipt(entry, **dict(result, state=self.settled_state(entry, rows)))
-
-    def settled(self, entry):
-        for dep in entry.get("dependencies", []):
-            receipt = self.receipt_of(dep)
-            if not receipt or receipt["state"] not in self.SETTLED:
-                return False
-        return True
-
-    def contained(self, entry, result, adapter):
-        """A ready publish is satisfied by an earlier upload of its page when
-        that upload is still the page's latest publication and the page
-        rendered now, after the entry's dependencies settled, has the same
-        bytes. Membership alone is not proof, since a page also shows claims
-        and receipts; nor are receipt timestamps, since a receipt can be
-        renamed into place after a render read the directory."""
-        return self.settled(entry) and self.current_matches(adapter, entry, result)
-
-    @staticmethod
-    def current_matches(adapter, entry, result):
-        try:
-            now = getattr(adapter, "current", lambda e: None)(entry)
-        except (OSError, KeyError, ValueError):
-            return False
-        if not now or not result.get("page_digest") or now.get("page_digest") != result["page_digest"]:
-            return False
-        # no upload of the page, successful or not, since this one
-        return all(now.get(k) == result[k] for k in ("revision", "epoch") if k in result)
-
-    def side_locks(self, entry, dependencies, gate):
+    def side_locks(self, entry, dependencies):
         """Keep destination ownership through both the adapter call and receipt."""
         stack = ExitStack()
-        if entry.get("gate") == "page":
-            return stack, {gate.region: gate}
         keys = []
-        if entry["kind"] in ("publish", "projection", "annotation"):
+        if entry["kind"] == "publish":
             keys.append(entry["target"])
         elif entry["kind"] in ("comment", "note"):
             keys += [dep["target"] for dep in dependencies if dep["kind"] == "publish"]
         elif entry["kind"] == "board":
             keys.append("board")
-        locks = {}
         try:
-            for offset, key in sorted({region(key): key for key in keys}.items()):
+            for _, key in sorted({region(key): key for key in keys}.items()):
                 lock = try_lock(self.locks, key)
                 if lock is None:
                     raise TimeoutError("delivery region busy")
-                locks[offset] = stack.enter_context(lock)
-            return stack, locks
+                stack.enter_context(lock)
+            return stack
         except BaseException:
             stack.close()
             raise
 
     ENTRY_SECONDS = 60
-    # the most of an entry's minute an optional batch scan may take
-    BATCH_SECONDS = 5
 
     def drain(self, adapter, limit=100, seconds=60, snapshot=None):
-        if snapshot is None:
-            snapshot = self.delivery_snapshot(limit)
-        else:
-            self.delivery_snapshot(0)           # for the held pages
-            snapshot = snapshot[:limit]
+        """Deliver what reviews owe, then upload owed pages: one at least,
+        whatever the time taken. Returns the outbox entries left."""
+        snapshot = self.delivery_snapshot(limit) if snapshot is None else snapshot[:limit]
         # Counted from here: reading a large outbox once took longer than the
         # whole pass, so nothing was ever delivered and it only grew.
         deadline = time.monotonic() + seconds
-        held = self.held_pages          # a fold that quarantines adds to it
         budget = deadline
         for selected in snapshot:
             if time.monotonic() >= budget:
                 break
-            if (selected.get("gate") == "page" and selected.get("kind") != "projection"
-                    and self.page_of(selected) in held):
-                continue
             # One entry's trouble is that entry's: a malformed record or an
             # unexpected error is recorded on it, and the drain carries on.
             try:
                 self._drain_one(adapter, selected, budget)
             except Exception as error:
                 self.quarantine(selected, error)
-                if selected.get("kind") == "projection":
-                    held.add(self.page_of(selected))
+        self.pages.drain(adapter, deadline)
         return [x for _, x, _ in sorted(self.outbox(), key=lambda item: item[0].name) if isinstance(x, dict)]
 
-    @staticmethod
-    def page_of(entry):
-        try:
-            return canonical(entry["target"])
-        except Exception:
-            return None
-
-    def quarantine(self, selected, error, held=None):
+    def quarantine(self, selected, error):
         """Record an unexpected failure on the one entry it struck, keeping
         its state (an uncertain comment stays uncertain), and back it off; an
-        entry that cannot even be read is reported and left as it is. held is
-        the entry's lock when the caller has it."""
+        entry that cannot even be read is reported and left as it is."""
         import traceback
         ident = selected.get("id") if isinstance(selected, dict) else None
         print("drain: entry %s failed: %s" % (ident, "".join(
@@ -1417,8 +958,7 @@ class Store:
             return
         path = self.root / "outbox" / (str(ident) + ".json")
         try:
-            gate = selected.get("gate", "pr")
-            lock = nullcontext() if held else try_lock(self.locks, selected["target"] if gate == "page" else selected["pr"])
+            lock = try_lock(self.locks, selected["pr"])
         except Exception:
             lock = None
         if lock is None:
@@ -1444,17 +984,13 @@ class Store:
         # gets a full minute. Handing it what was left of a short budget
         # failed publishes and comments on a deadline until they gave up.
         deadline = max(budget, time.monotonic() + self.ENTRY_SECONDS)
-        delivered = False
-        gate = selected.get("gate", "pr")
-        key = selected["target"] if gate == "page" else selected["pr"]
-        lock = try_lock(self.locks, key)
+        lock = try_lock(self.locks, selected["pr"])
         if lock is None:
             return
         with lock:
-            if gate == "pr":
-                if not self.clean_owner(lock, deadline):
-                    return
-                self.rebuild(lock, selected["pr"])
+            if not self.clean_owner(lock, deadline):
+                return
+            self.rebuild(lock, selected["pr"])
             path = self.root / "outbox" / (selected["id"] + ".json")
             entry = read(path)
             if not entry or self.has_receipt(entry["id"]):
@@ -1482,7 +1018,7 @@ class Store:
             try:
                 if hasattr(adapter, "credentials"):
                     credentials = adapter.credentials(entry, deadline)
-                side_stack, side_locks = self.side_locks(entry, dependencies, lock)
+                side_stack = self.side_locks(entry, dependencies)
             except TimeoutError:
                 credentials.close()
                 return
@@ -1490,68 +1026,26 @@ class Store:
                 credentials.close()     # a lease must never outlive this entry
                 raise
             try:
-                if entry["kind"] == "projection" and gate == "page":
-                    merged = self.fold_projections(lock, entry)
-                    if len(merged) == 1:
-                        self.receipt(merged[0], "published")
-                    elif merged:
-                        self.receipts([self.receipt_record(x, "published") for x in merged])
-                    return
-                if entry["kind"] == "projection":
-                    self._merge_membership(side_locks[region(entry["target"])], entry["target"], entry["patches"])
-                    result = {"state": "published"}
+                if entry["state"] in ("sending", "uncertain"):
+                    current = self.current(entry["pr"])
+                    entry["superseded"] = bool(current and isinstance(entry["generation"], int) and current["generation"] > entry["generation"])
+                    result = adapter.reconcile(entry, deadline)
+                    if result is None:
+                        return
                 else:
-                    if entry["state"] in ("sending", "uncertain"):
-                        current = self.current(entry["pr"])
-                        entry["superseded"] = bool(current and isinstance(entry["generation"], int) and current["generation"] > entry["generation"])
-                        result = adapter.reconcile(entry, deadline)
-                        if result is None:
-                            return
-                    else:
-                        current = self.current(entry["pr"])
-                        if current and entry["kind"] in ("publish", "board", "annotation"):
-                            entry["effective_generation"] = entry["generation"] if entry.get("retained") else current["generation"]
-                        prepared = adapter.prepare(entry, deadline) if hasattr(adapter, "prepare") else None
-                        if prepared is not None:
-                            self.receipt(entry, **prepared)
-                            return
-                        # A page renders its whole membership, so a render
-                        # begun after this entry's projection settled already
-                        # carries it; each re-render took seconds and an all
-                        # run owes dozens of the same page.
-                        whole = entry["kind"] == "publish" and not entry.get("retained")
-                        target = canonical(entry["target"]) if whole else None
-                        # the page's last verified upload to this entry's
-                        # destination, proven by rendering now
-                        done = getattr(adapter, "confirmed", lambda e: None)(entry) if whole else None
-                        # the page's other owed publishes, frozen before the
-                        # render so it shows what they wait on
-                        batch = (self.page_batch(entry, adapter, min(deadline, time.monotonic() + self.BATCH_SECONDS))
-                                 if done and gate == "page" else [])
-                        if done and self.contained(entry, done, adapter):
-                            page_lock = lock if gate == "page" else side_locks.get(region(entry["target"]))
-                            self.settle_from(entry, done, page_lock, self.destination(adapter, entry))
-                            review_metrics.count("local", "publish settled by a render")
-                            self.settle_batch(batch, done, adapter, deadline, page_lock,
-                                              "publish settled by a shared render")
-                            return
-                        delivered = True
-                        entry["state"] = "sending"
-                        entry["payload_digest"] = digest(entry.get("payload", {}))
-                        atomic(path, entry)
-                        result = adapter.deliver(entry, deadline)
-                        self.crash("remote_effect")
-                if entry["kind"] in ("publish", "annotation") and not entry.get("retained"):
-                    # before the receipt: a crash between leaves the entry
-                    # owed, never a receipted upload with an older record.
-                    # An annotation uploads the whole page too: unrecorded,
-                    # it left every row on the page stale.
-                    page_lock = lock if gate == "page" else side_locks.get(region(entry["target"]))
-                    self.record_published(page_lock, entry["target"], result,
-                                          self.destination(adapter, entry))
+                    current = self.current(entry["pr"])
+                    if current and entry["kind"] in ("publish", "board"):
+                        entry["effective_generation"] = entry["generation"] if entry.get("retained") else current["generation"]
+                    prepared = adapter.prepare(entry, deadline) if hasattr(adapter, "prepare") else None
+                    if prepared is not None:
+                        self.receipt(entry, **prepared)
+                        return
+                    entry["state"] = "sending"
+                    entry["payload_digest"] = digest(entry.get("payload", {}))
+                    atomic(path, entry)
+                    result = adapter.deliver(entry, deadline)
+                    self.crash("remote_effect")
                 self.receipt(entry, **result)
-                if entry["kind"] == "publish" and entry.get("gate") == "page" and delivered:
-                    self._coalesce(entry, result, adapter, deadline, lock)
             except (OSError, TimeoutError) as error:
                 entry["failures"] += 1
                 entry["next_attempt"] = time.time() + min(3600, 60 * 2 ** (entry["failures"] - 1))
@@ -1579,18 +1073,9 @@ class StubAdapter:
                   "deprecate": "deprecated", "note": "posted"}
         result = {"state": entry.get("outcome", states.get(entry["kind"], "published")),
                   "payload_digest": entry["payload_digest"], "target_id": entry["id"]}
-        if entry["kind"] in ("publish", "annotation"):
+        if entry["kind"] == "publish" and not entry.get("retained"):
             result["page_digest"] = self.current(entry)["page_digest"]
-            if not entry.get("retained") and not entry.get("landing"):
-                from review_render import Renderer
-                renderer = Renderer(Store(self.root.parent))
-                try:
-                    renderer.body(canonical(entry["target"]))
-                    result["views"] = renderer.views
-                except (OSError, KeyError, ValueError, IndexError):
-                    pass
-            if not entry.get("retained"):
-                atomic(self.root / "confirmed" / (digest(canonical(entry["target"])) + ".json"), result)
+            atomic(self.root / "confirmed" / (digest(canonical(entry["target"])) + ".json"), result)
         atomic(self.root / (entry["id"] + ".json"), {"entry": entry, "result": result})
         return result
 
@@ -1600,15 +1085,12 @@ class StubAdapter:
         return read(self.root / "confirmed" / (digest(canonical(entry["target"])) + ".json"))
 
     def current(self, entry):
-        """The stub's page is its membership, and for a landing page the label
-        publishes it can see, as the real renderer reads them."""
-        path = self.root.parent / "membership" / (digest(canonical(entry["target"])) + ".json")
-        rows = read(path)
-        # a page renders its rows, not the views delivery records on them
-        page = json.dumps({pr: {k: v for k, v in row.items() if k != "published"}
-                           for pr, row in rows.items()}, sort_keys=True) if rows is not None else "empty"
+        """The stub's page is its rows, and for a landing page the label pages
+        it can see, as the real renderer reads them."""
+        page = json.dumps(Store(self.root.parent).pages.rows(entry["target"]), sort_keys=True)
         if entry.get("landing"):
-            page += " ".join(sorted(p.name for p in (self.root.parent / "receipts").glob("*.json")))
+            page += " ".join(p.name + p.read_text() for p in sorted((self.root / "confirmed").glob("*.json"))
+                             if p.stem != digest(canonical(entry["target"])))
         return dict(page_digest=digest(page))
 
     def reconcile(self, entry, deadline):

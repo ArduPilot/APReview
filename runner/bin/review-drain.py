@@ -26,6 +26,7 @@ try:
 except OSError:
     raise SystemExit(0)
 s = Store(a.data)
+s.pages.owed()              # refuse a store not yet, or not wholly, imported
 review_metrics.context(process="drain", data=a.data)
 g = GitHub(
     c.get("github_recordings"),
@@ -33,28 +34,26 @@ g = GitHub(
     c.get("github_accounts"),
     writes=c.get("github_writes", False),
 )
-# A controller that died between journalling a page operation and fanning
-# it out leaves entries waiting on it for ever; recover before draining.
-# One pass takes at most a hundred entries, a few seconds' work; an all run
-# queues some two thousand, so a single pass per cron slot left comments
-# hours behind. Keep passing while entries settle, inside the five minutes.
-# Settled, not a shrinking outbox: a running controller adds entries faster
-# than one pass removes them, and that stopped the drain after one pass.
+# A pass takes at most a hundred entries. Keep passing while entries settle,
+# inside the five minutes. Settled, not a shrinking outbox: a running
+# controller adds entries, and that stopped the drain after one pass.
 adapter = Delivery(s, g, c)
 for _ in s.outbox():        # read before the clock starts, however many there are
     pass
 deadline = time.monotonic() + BUDGET
 while True:
     if time.monotonic() < deadline - 30:
-        # a journal fans out only where its page was free; the rest wait for
-        # recovery, which one slice per cron slot reached hours late
+        # reviews a dead controller accepted without queueing their deliveries
         s.recover_slice(limit=1000)         # its seconds are the bound
     before = {p.name for p in (s.root / "outbox").glob("*.json")}
     debts = s.drain(adapter, seconds=min(60, max(0, deadline - time.monotonic())))
-    if not debts or time.monotonic() >= deadline:
+    pages = s.pages.owed()
+    if not (debts or pages) or time.monotonic() >= deadline:
         break
     if before <= {p.name for p in (s.root / "outbox").glob("*.json")}:
         break
+s.pages.expire()
+s.pages.backup()
 # the runs page warns when this goes stale: delivery depends on it
-atomic(os.path.join(a.data, "drain-last.json"), dict(at=time.time(), owed=len(debts or [])))
-raise SystemExit(1 if debts else 0)
+atomic(os.path.join(a.data, "drain-last.json"), dict(at=time.time(), owed=len(debts or []) + len(pages)))
+raise SystemExit(1 if debts or pages else 0)

@@ -29,8 +29,8 @@ class ReviewStore(unittest.TestCase):
         self.addCleanup(self.lock.close)
 
     def intents(self):
-        return [{"kind": "publish", "target": "page:end/a"},
-                {"kind": "publish", "target": "page:end/b"},
+        return [{"kind": "publish", "target": "page:end/a", "retained": True},
+                {"kind": "publish", "target": "page:end/b", "retained": True},
                 {"kind": "comment", "target": PR}]
 
     def accept(self):
@@ -94,11 +94,11 @@ class ReviewStore(unittest.TestCase):
             path.unlink()
         claim = complete_claim(self.store, self.lock, run="new", request="new")
         self.store.accept(self.lock, PR, claim, [{"kind": "comment", "target": PR}])
-        self.assertEqual(len(self.store.bundle(PR)["intents"]), 3)
+        self.assertEqual(len(self.store.bundle(PR)["intents"]), 1)
         self.assertEqual(len(list(self.store.chain(PR))), 2)
         old = delivery_id(PR, 1, "comment", PR)
         self.assertEqual(read(self.root / "receipts" / (old + ".json"))["state"], "superseded")
-        self.assertEqual(len(list((self.root / "outbox").glob("*.json"))), 5)
+        self.assertEqual(len(list((self.root / "outbox").glob("*.json"))), 3)
 
     def test_a_publish_failed_five_times_is_retried_once_its_backoff_passes(self):
         # a full publishing disk failed every upload for hours; nothing reset
@@ -128,7 +128,7 @@ class ReviewStore(unittest.TestCase):
         self.assertTrue(self.store.has_receipt(comment))
 
     def test_only_page_and_board_deliveries_retry_past_five_failures(self):
-        expected = dict(publish=False, annotation=False, board=False, comment=True, note=True, deprecate=True)
+        expected = dict(publish=False, board=False, comment=True, note=True, deprecate=True)
         for kind, stopped in expected.items():
             self.assertEqual(Store.given_up(dict(kind=kind, failures=5)), stopped, kind)
             self.assertFalse(Store.given_up(dict(kind=kind, failures=4)), kind)
@@ -182,112 +182,6 @@ class ReviewStore(unittest.TestCase):
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(child.wait(timeout=30), 1)          # nothing left to retry
 
-    def test_retiring_a_page_supersedes_its_debts_and_frees_the_comment(self):
-        self.accept()
-        outbox = self.root / "outbox"
-        comment = delivery_id(PR, 1, "comment", PR)
-        ident = delivery_id(PR, 1, "publish", "page:end/a")
-        entry = read(outbox / (ident + ".json"))
-        # failing, and backed off: retire is how it ends before the next retry
-        entry.update(state="uncertain", failures=5, next_attempt=time.time() + 3600,
-                     error="rsync failed: Unknown module")
-        atomic(outbox / (ident + ".json"), entry)
-        # the comment waits on the page, and a run-journal republish of the
-        # same page is keyed by operation rather than generation
-        waiting = read(outbox / (comment + ".json"))
-        waiting["dependencies"] = [ident]
-        atomic(outbox / (comment + ".json"), waiting)
-        op = dict(entry, id=delivery_id(PR, "op", "publish", "page:end/a"), generation="op", gate="page")
-        atomic(outbox / (op["id"] + ".json"), op)
-        self.lock.close()
-        self.assertFalse(self.store.drain(StubAdapter(self.root)) == [])
-        self.assertTrue((outbox / (comment + ".json")).exists())
-        child = python((BIN / "review-retire.py").read_text(), "--data", self.root,
-                       "--reason", "module gone", "page:end/a", PR,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        out, err = child.communicate(timeout=30)
-        self.assertEqual(child.returncode, 0, err)
-        for retired in (ident, op["id"]):
-            receipt = read(self.root / "receipts" / (retired + ".json"))
-            self.assertEqual((receipt["state"], receipt["reason"]), ("superseded", "module gone"))
-            self.assertFalse((outbox / (retired + ".json")).exists())
-        rows = read(self.root / "membership" / (digest("page:end/a") + ".json"))
-        self.assertTrue(rows[PR]["removed"])
-        lock = try_lock(self.store.locks, PR)
-        with lock:
-            self.store.rebuild(lock, PR)
-        self.assertFalse((outbox / (ident + ".json")).exists())
-        self.store.drain(StubAdapter(self.root))
-        self.assertEqual(read(self.root / "receipts" / (comment + ".json"))["state"], "posted")
-        # the next generation inherits page b, a mutable destination, but not
-        # the retired page a
-        with try_lock(self.store.locks, PR) as lock:
-            claim = complete_claim(self.store, lock, run="new", request="new")
-            self.store.accept(lock, PR, claim, [{"kind": "comment", "target": PR}])
-        targets = [i["target"] for i in self.store.bundle(PR)["intents"] if i["kind"] == "publish"]
-        self.assertEqual(targets, ["page:end/b"])
-
-    def test_one_page_publish_settles_every_owed_publish_of_that_page(self):
-        # every progress step of every PR on a page journals a publish of it;
-        # the page renders whole, so one delivery answers them all
-        target = "page:end/shared"
-        outbox = self.root / "outbox"
-        entries = []
-        for n in range(1, 4):
-            projection = dict(id=f"proj{n}", pr=f"pr:owner/repo#{n}", generation=f"op{n}", kind="projection",
-                              target=target, gate="page", patches={f"pr:owner/repo#{n}": {"ticket": n + 1, "removed": False}},
-                              state="owed", failures=0, next_attempt=0)
-            publish = dict(id=f"pub{n}", pr=f"pr:owner/repo#{n}", generation=f"op{n}", kind="publish",
-                           target=target, gate="page", dependencies=[f"proj{n}"], state="owed", failures=0, next_attempt=0)
-            for entry in (projection, publish):
-                atomic(outbox / (entry["id"] + ".json"), entry)
-            entries.append(publish)
-        # a publish whose projection has not merged must wait
-        atomic(outbox / "pub9.json", dict(id="pub9", pr="pr:owner/repo#9", generation="op9", kind="publish",
-                                          target=target, gate="page", dependencies=["proj9"], state="owed",
-                                          failures=0, next_attempt=0))
-        self.lock.close()
-        adapter = StubAdapter(self.root)
-        self.store.drain(adapter)
-        for entry in entries:
-            self.assertEqual(self.store.receipt_of(entry["id"])["state"], "published")
-        delivered = [read(p)["entry"]["id"] for p in adapter.root.glob("*.json") if read(p)["entry"]["kind"] == "publish"]
-        self.assertEqual(len(delivered), 1)
-        self.assertTrue((outbox / "pub9.json").exists())
-        self.assertFalse((self.root / "receipts" / "pub9.json").exists())
-
-    def test_a_page_renders_once_for_the_owed_publishes_of_several_prs(self):
-        self.accept()
-        self.lock.close()
-        other = "pr:owner/repo#2"
-        with try_lock(self.store.locks, other) as lock:
-            self.store.accept(lock, other, complete_claim(self.store, lock, pr=other), self.intents())
-        adapter = StubAdapter(self.root)
-        self.store.drain(adapter)
-        renders = [read(p)["entry"]["target"] for p in adapter.root.glob("*.json")
-                   if read(p)["entry"]["kind"] == "publish"]
-        self.assertEqual(sorted(renders), ["page:end/a", "page:end/b"])
-        for pr in (PR, other):
-            receipts = [read(p) for p in (self.root / "receipts").glob("*.json")]
-            self.assertTrue([r for r in receipts if r.get("pr") == pr and r.get("kind") == "comment"
-                             and r["state"] == "posted"], pr)
-
-    def test_a_bounded_pass_takes_projections_before_the_publishes_that_wait_on_them(self):
-        target = "page:end/shared"
-        outbox = self.root / "outbox"
-        # ids chosen so every publish sorts before every projection by id alone
-        for n in range(1, 6):
-            atomic(outbox / f"zzz-proj{n}.json", dict(id=f"zzz-proj{n}", pr=f"pr:owner/repo#{n}", generation=f"op{n}",
-                                                     kind="projection", target=target, gate="page",
-                                                     patches={f"pr:owner/repo#{n}": {"ticket": n, "removed": False}},
-                                                     state="owed", failures=0, next_attempt=0))
-            atomic(outbox / f"aaa-pub{n}.json", dict(id=f"aaa-pub{n}", pr=f"pr:owner/repo#{n}", generation=f"op{n}",
-                                                    kind="publish", target=target, gate="page",
-                                                    dependencies=[f"zzz-proj{n}"], state="owed", failures=0, next_attempt=0))
-        self.lock.close()
-        self.store.drain(StubAdapter(self.root), limit=6)
-        self.assertEqual(list((self.root / "outbox").glob("*.json")), [])
-
     def test_an_entry_removed_by_a_concurrent_drain_does_not_end_this_one(self):
         # read() answers None for a file that vanished between glob and read;
         # a null body is the same thing to the snapshot
@@ -296,55 +190,6 @@ class ReviewStore(unittest.TestCase):
         self.assertEqual(self.store.delivery_snapshot(), [])
         self.lock.close()
         self.store.drain(StubAdapter(self.root))
-
-    def test_a_journal_is_fanned_out_at_once_and_forgotten_when_delivered(self):
-        ident = self.store.journal("run", "discovery", PR, [
-            {"kind": "projection", "target": "page:end/q", "gate": "page",
-             "patches": {PR: {"ticket": 1, "removed": False}}}])
-        projection = delivery_id(PR, ident, "projection", "page:end/q")
-        self.assertTrue((self.root / "outbox" / (projection + ".json")).exists())
-        self.lock.close()
-        self.store.drain(StubAdapter(self.root))
-        self.assertTrue((self.root / "receipts" / (projection + ".json")).exists())
-        self.store.recover_slice()
-        self.assertFalse((self.root / "operations" / (ident + ".json")).exists())
-
-    def test_a_journal_a_dead_controller_never_fanned_out_is_recovered_by_the_drain(self):
-        # the controller journalled a page operation and died before the
-        # outbox entries existed; a publish elsewhere waits on its projection
-        # the page is busy at journal time, so nothing is fanned out then
-        holder = python("import sys,time; from review_lock import try_lock; l = try_lock(sys.argv[1], sys.argv[2]); "
-                        "print('held', flush=True); time.sleep(30)", self.store.locks, "page:end/p",
-                        stdout=subprocess.PIPE, text=True)
-        self.assertEqual(holder.stdout.readline().strip(), "held")
-        ident = self.store.journal("run", "discovery", PR, [
-            {"kind": "projection", "target": "page:end/p", "gate": "page",
-             "patches": {PR: {"ticket": 1, "removed": False}}}])
-        stop(holder)
-        projection = delivery_id(PR, ident, "projection", "page:end/p")
-        self.assertFalse((self.root / "outbox" / (projection + ".json")).exists())
-        waiting = dict(id="waiting", pr=PR, generation=1, kind="publish", target="page:end/p",
-                       dependencies=[projection], state="owed", failures=0, next_attempt=0)
-        atomic(self.root / "outbox" / "waiting.json", waiting)
-        self.lock.close()
-        self.store.drain(StubAdapter(self.root))
-        self.assertTrue((self.root / "outbox" / "waiting.json").exists())
-        pending = self.store.recover_slice()
-        self.assertFalse(pending)
-        self.store.drain(StubAdapter(self.root))
-        self.assertEqual(read(self.root / "receipts" / (projection + ".json"))["state"], "published")
-        self.assertFalse((self.root / "outbox" / "waiting.json").exists())
-
-    def test_a_page_row_keeps_only_what_the_page_needs(self):
-        # a row once held the whole discovery candidate, diff and thread
-        # included, and every projection rewrote megabytes of it
-        page = "page:end/rows"
-        self.lock.close()
-        self.store.merge_membership(page, {PR: {"ticket": 1, "removed": False, "ci": {"state": "passing"},
-                                                "candidate": {"diff": "x" * 100000}}})
-        row = read(self.root / "membership" / (digest(page) + ".json"))[PR]
-        self.assertNotIn("candidate", row)
-        self.assertEqual(row["ci"], {"state": "passing"})
 
     def finish_with_reconciliation(self, claim):
         from review_schema import FILES, canned
@@ -493,49 +338,6 @@ class ReviewStore(unittest.TestCase):
         self.assertEqual(effects[0].stat().st_mtime_ns, first)
         self.assertFalse(list((self.root / "outbox").glob("*.json")))
 
-    def test_an_older_observation_arriving_late_never_overrides_a_newer_one(self):
-        page = "page:end/latest"
-        self.store.merge_membership(page, {PR: {"ticket": 10, "removed": False}})
-        self.store.merge_membership(page, {PR: {"ticket": 12, "removed": False}})
-        rows = self.store.merge_membership(page, {PR: {"ticket": 11, "removed": True}})
-        self.assertFalse(rows[PR]["removed"])
-        self.assertEqual(rows[PR]["ticket"], 12)
-
-    def test_an_outcome_replaces_its_own_discovery_in_either_order(self):
-        page = "page:end/progress"
-        merge = lambda **patch: self.store.merge_membership(page, {PR: dict(removed=False, **patch)})[PR]
-        merge(ticket=5, progress="discovery")
-        self.assertEqual(merge(ticket=5, progress="deferred")["progress"], "deferred")
-        # discovery of the same observation merged late does not regress it
-        self.assertEqual(merge(ticket=5, progress="discovery")["progress"], "deferred")
-        # a refresh of the same observation is an earlier step than its outcome
-        self.assertEqual(merge(ticket=5, progress="refresh-5")["progress"], "deferred")
-        # an older observation still changes nothing, whatever its step
-        row = merge(ticket=4, progress="dropped", ci={"state": "failure"})
-        self.assertEqual((row["ticket"], row["progress"], row.get("ci")), (5, "deferred", None))
-        # equal ticket moves progress only, never removal
-        self.assertFalse(self.store.merge_membership(page, {PR: {"ticket": 5, "removed": True,
-                                                                 "progress": "x"}})[PR]["removed"])
-
-    def test_rediscovery_keeps_the_last_outcome_of_a_listed_row(self):
-        page = "page:end/progress"
-        merge = lambda **patch: self.store.merge_membership(page, {PR: patch})[PR]
-        merge(ticket=1, removed=False, progress="deferred")
-        row = merge(ticket=2, removed=False, progress="discovery", ci={"state": "success"})
-        self.assertEqual((row["ticket"], row["progress"], row["ci"]["state"]), (2, "deferred", "success"))
-        self.assertEqual(merge(ticket=3, removed=False, progress="refresh-3")["progress"], "refresh-3")
-        # a different outcome of the new observation replaces the kept one,
-        # merged after its discovery or before it
-        for first, second in (("discovery", "reused"), ("reused", "discovery")):
-            page = "page:end/order-" + first
-            merge = lambda **patch: self.store.merge_membership(page, {PR: patch})[PR]
-            merge(ticket=1, removed=False, progress="deferred")
-            merge(ticket=2, removed=False, progress=first)
-            self.assertEqual(merge(ticket=2, removed=False, progress=second)["progress"], "reused")
-        # a row that was removed starts again from discovery
-        merge(ticket=4, removed=True, progress="dropped")
-        self.assertEqual(merge(ticket=5, removed=False, progress="discovery")["progress"], "discovery")
-
     def test_a_lost_comment_response_is_reconciled_not_reposted(self):
         self.accept()
         self.lock.close()
@@ -614,159 +416,12 @@ class ReviewStore(unittest.TestCase):
         delivered = sorted(read(p)["entry"]["id"] for p in adapter.root.glob("*.json"))
         self.assertEqual(delivered, ["land1", "land2"])
 
-    def test_coalescing_settles_only_what_was_ready_before_its_render(self):
-        landing = "page:end/2026_10_04/devcall_pr_reviews.html"
-        outbox, receipts = self.root / "outbox", self.root / "receipts"
-        self.store.receipt(dict(id="label1", pr="pr:o/r#1", generation="op1", kind="publish",
-                                target="page:end/2026_10_04/A/devcall_pr_reviews.html"), "published")
-        for n in (1, 2, 3):
-            atomic(outbox / f"land{n}.json", dict(id=f"land{n}", pr=f"pr:o/r#{n}", generation=f"op{n}",
-                                                  kind="publish", target=landing, gate="page", landing=True,
-                                                  dependencies=["label1" if n < 3 else "label3"], state="owed",
-                                                  failures=0, next_attempt=0))
-        self.lock.close()
-        adapter = StubAdapter(self.root)
-        real = adapter.current
-        def current(entry, calls=[]):
-            calls.append(1)
-            if len(calls) == 2:
-                # land3's dependency settles after the batch was chosen and
-                # before the render; the stub page does not change with it
-                self.store.receipt(dict(id="label3", pr="pr:o/r#3", generation="op3", kind="publish",
-                                        target="page:end/2026_10_04/A/devcall_pr_reviews.html"), "published")
-            return {"page_digest": "same"}
-        adapter.current = current
-        real_deliver = adapter.deliver
-        adapter.deliver = lambda entry, deadline: dict(real_deliver(entry, deadline), page_digest="same")
-        self.store.drain(adapter, limit=1)
-        settled = self.receipted("land")
-        self.assertEqual(settled, ["land1", "land2"])
-
     def receipted(self, prefix):
         """The ids with a receipt, in a file or in the ledger."""
         names = {p.stem for p in (self.root / "receipts").glob("*.json")}
         if (self.root / "receipts.db").exists():
             names |= {row[0] for row in self.store.ledger().execute("SELECT id FROM receipt")}
         return sorted(x for x in names if x.startswith(prefix))
-
-    def shared_render(self, extra=()):
-        """Owed publishes of one page an earlier upload already shows, and
-        a stub that counts its renders."""
-        import review_metrics
-        page, outbox = "page:end/shared", self.root / "outbox"
-        self.store.merge_membership(page, {PR: dict(ticket=1, removed=False)})
-        self.store.receipt(dict(id="proj", pr=PR, generation="op", kind="projection", target=page), "published")
-        for n in range(1, 4):
-            atomic(outbox / f"pub{n}.json", dict(id=f"pub{n}", pr=f"pr:o/r#{n}", generation=f"op{n}",
-                                                 kind="publish", target=page, gate="page", dependencies=["proj"],
-                                                 state="owed", failures=0, next_attempt=0))
-        for ident, changes in extra:
-            atomic(outbox / f"{ident}.json", dict(read(outbox / "pub3.json"), id=ident, **changes))
-        self.lock.close()
-        adapter = StubAdapter(self.root)
-        atomic(adapter.root / "confirmed" / (digest(page) + ".json"),
-               dict(adapter.current({"target": page}), state="published", views={PR: "shown"}))
-        renders = []
-        real = adapter.current
-        adapter.current = lambda entry: renders.append(entry["id"]) or real(entry)
-        adapter.deliver = Mock(side_effect=AssertionError("no upload"))
-        review_metrics._counts.clear()
-        return adapter, renders, lambda what: review_metrics._counts.get("local/" + what, [0])[0]
-
-    def test_one_render_settles_every_owed_publish_of_the_page_it_shows(self):
-        adapter, renders, count = self.shared_render()
-        self.store.drain(adapter, limit=1)
-        self.assertEqual(len(renders), 1)
-        self.assertEqual(self.receipted("pub"), ["pub1", "pub2", "pub3"])
-        self.assertFalse(list((self.root / "outbox").glob("pub*.json")))
-        self.assertEqual((count("publish settled by a render"), count("publish settled by a shared render")), (1, 2))
-        # recorded under the page lock, as an upload's own settle is
-        row = read(self.root / "membership" / (digest("page:end/shared") + ".json"))[PR]
-        self.assertEqual(row["published"]["view"], "shown")
-
-    def test_a_shared_render_settles_nothing_it_does_not_prove(self):
-        adapter, renders, count = self.shared_render([
-            ("zretained", dict(retained=True)),
-            ("zelsewhere", dict(dest="other")),
-            ("zlate", dict(dependencies=["late-proj"])),
-            ("zwaiting", dict(dependencies=["never"]))])
-        # a file whose id names another entry: its receipt would remove that one
-        atomic(self.root / "outbox" / "zmisnamed.json", dict(read(self.root / "outbox" / "pub3.json"), id="zother"))
-        atomic(self.root / "outbox" / "zshape.json", dict(read(self.root / "outbox" / "pub3.json"), id="zshape",
-                                                          dependencies={}))
-        adapter.destination_of = lambda entry: entry.get("dest")
-        real = adapter.current
-        def current(entry):
-            # settles after the batch was frozen: the render may not show it
-            self.store.receipt(dict(id="late-proj", pr=PR, generation="op", kind="projection",
-                                    target=entry["target"]), "published")
-            return real(entry)
-        adapter.current = current
-        self.store.drain(adapter, limit=1)
-        self.assertEqual([x for x in self.receipted("") if x != "proj"],
-                         ["late-proj", "pub1", "pub2", "pub3"])
-        self.assertEqual(sorted(p.stem for p in (self.root / "outbox").glob("*.json")),
-                         ["zelsewhere", "zlate", "zmisnamed", "zretained", "zshape", "zwaiting"])
-
-    def test_a_render_that_shows_a_change_settles_no_batch(self):
-        adapter, renders, count = self.shared_render()
-        self.store.merge_membership("page:end/shared", {"pr:o/r#9": dict(ticket=1, removed=False)})
-        adapter.deliver = lambda entry, deadline: (_ for _ in ()).throw(OSError("down"))
-        self.store.drain(adapter, limit=1)
-        self.assertFalse(self.receipted("pub"))
-        self.assertEqual(count("publish settled by a shared render"), 0)
-
-    def test_a_crash_midway_through_a_shared_render_leaves_each_entry_whole(self):
-        adapter, renders, count = self.shared_render()
-        removed = []
-        def crash(point):
-            if point == "outbox_removed":
-                removed.append(1)
-                if len(removed) == 2:
-                    raise Crash()
-        self.store.crash = crash
-        with self.assertRaises(Crash):
-            self.store.drain(adapter, limit=1)
-        # the batch is receipted whole; an entry left behind is dropped, not sent
-        self.assertEqual(self.receipted("pub"), ["pub1", "pub2", "pub3"])
-        self.assertEqual(len(list((self.root / "outbox").glob("pub*.json"))), 1)
-        self.store.crash = lambda point: None
-        self.store.drain(adapter)
-        self.assertEqual(list((self.root / "outbox").glob("pub*.json")), [])
-
-    def test_a_failed_batch_settle_is_not_charged_to_the_settled_entry(self):
-        adapter, renders, count = self.shared_render()
-        self.store.receipts = Mock(side_effect=OSError("disk full"))
-        self.store.drain(adapter, limit=1)
-        self.assertEqual(self.receipted("pub"), ["pub1"])
-        outbox = self.root / "outbox"
-        self.assertEqual(sorted(p.stem for p in outbox.glob("pub*.json")), ["pub2", "pub3"])
-        self.assertEqual([read(outbox / f"pub{n}.json")["failures"] for n in (2, 3)], [0, 0])
-
-    def test_a_slow_batch_scan_leaves_the_entry_its_deadline(self):
-        adapter, renders, count = self.shared_render([("z%d" % n, {}) for n in range(10)])
-        # the page changed: the entry must upload after the scan
-        self.store.merge_membership("page:end/shared", {"pr:o/r#9": dict(ticket=1, removed=False)})
-        adapter.deliver = StubAdapter(self.root).deliver
-        clock, real = [time.monotonic()], self.store.settled
-        def settled(entry):
-            clock[0] += 10
-            return real(entry)
-        self.store.settled = settled
-        with patch("review_store.time.monotonic", lambda: clock[0]):
-            self.store.drain(adapter, limit=1)
-        self.assertTrue(self.store.has_receipt("pub1"))
-        self.assertFalse((self.root / "outbox" / "pub1.json").exists())
-
-    def test_a_shared_render_stops_settling_at_the_entry_deadline(self):
-        adapter, renders, count = self.shared_render()
-        real, late = time.monotonic, []
-        current = adapter.current
-        adapter.current = lambda entry: late.append(1) or current(entry)
-        with patch("review_store.time.monotonic", lambda: real() + (3600 if late else 0)):
-            self.store.drain(adapter, limit=1)
-        self.assertEqual(self.receipted("pub"), ["pub1"])
-        self.assertEqual(count("publish settled by a shared render"), 0)
 
     def test_last_worked_is_the_newest_generation_or_its_posting(self):
         self.assertIsNone(self.store.last_worked(PR))
@@ -1101,16 +756,12 @@ class ReviewStore(unittest.TestCase):
         self.lock.close()
         atomic(self.root / "outbox" / "bad.json", dict(id="bad", pr="", kind="comment", target="x",
                                                        next_attempt=0, failures=0))
-        atomic(self.root / "outbox" / "bad2.json", dict(id="bad2", pr=PR, kind="publish", gate="page",
-                                                        target="page:bad", next_attempt=0, failures=0))
         self.assertEqual(self.store.delivery_snapshot(limit=10), [])
 
     def test_an_entry_gated_on_the_wrong_kind_of_key_never_enters_selection(self):
         self.lock.close()
         atomic(self.root / "outbox" / "bad.json", dict(id="bad", pr="permit:claude:255", kind="comment",
                                                        next_attempt=0, failures=0))
-        atomic(self.root / "outbox" / "bad2.json", dict(id="bad2", pr=PR, kind="publish", gate="page",
-                                                        target=PR, next_attempt=0, failures=0))
         self.assertEqual(self.store.delivery_snapshot(limit=10), [])
 
     def test_an_entry_whose_id_is_not_its_filename_never_enters_selection(self):
@@ -1155,45 +806,6 @@ class ReviewStore(unittest.TestCase):
         (self.root / "drain-recovery.json").write_text("{broken")
         self.store.recover_slice()
 
-    def test_a_failed_projection_holds_every_publish_of_its_page(self):
-        self.lock.close()
-        outbox = self.root / "outbox"
-        atomic(outbox / "projb.json", dict(id="projb", pr=PR, generation="op", kind="projection",
-                                           target="page:end/a", gate="page", patches={PR: {"ticket": 2}},
-                                           state="owed", failures=0, next_attempt=0))
-        atomic(outbox / "puba.json", dict(id="puba", pr="pr:owner/repo#2", generation="op", kind="publish",
-                                          target="page:end/a", gate="page", state="owed", failures=0,
-                                          next_attempt=0))
-        atomic(outbox / "pubc.json", dict(id="pubc", pr="pr:owner/repo#2", generation="op", kind="publish",
-                                          target="page:end/c", gate="page", state="owed", failures=0,
-                                          next_attempt=0))
-        for _ in range(2):                                     # this pass and the next
-            for p in outbox.glob("*.json"):
-                e = read(p); e["next_attempt"] = 0; atomic(p, e)
-            self.store.drain(StubAdapter(self.root))
-            self.assertFalse(self.store.has_receipt("puba"))   # same page: waits with the failed merge
-        self.assertTrue(self.store.has_receipt("pubc"))        # another page goes
-
-    def test_inherited_intents_drop_dead_waits_and_follow_the_new_projection(self):
-        old = [{"kind": "projection", "target": "page:end/old", "patches": {PR: {"generation": 1}},
-                "dependencies": ["ghost", "queued"]},
-               {"kind": "publish", "target": "page:end/old",
-                "dependencies": [delivery_id(PR, 1, "projection", "page:end/old")]},
-               {"kind": "comment", "target": PR}]
-        atomic(self.root / "outbox" / "queued.json", {"id": "queued"})
-        self.store.accept(self.lock, PR, complete_claim(self.store, self.lock, run="r1"), old)
-        claim = complete_claim(self.store, self.lock, run="r2", request="q2")
-        self.store.accept(self.lock, PR, claim, [{"kind": "comment", "target": PR}])
-        bundle = self.store.bundle(PR)
-        self.assertEqual(bundle["generation"], 2)
-        projection = [i for i in bundle["intents"] if i["kind"] == "projection"][0]
-        publish = [i for i in bundle["intents"] if i["kind"] == "publish"][0]
-        self.assertEqual(projection["dependencies"], ["queued"])            # the dead wait is gone
-        self.assertEqual(projection["patches"][PR]["generation"], 2)
-        self.assertEqual(publish["dependencies"], [projection["id"]])       # waits on its own generation
-        # the recipe recovery replays holds the inherited intents as accepted
-        self.assertEqual(len(self.store.claim(PR)["prepared"]), 3)
-
     def test_a_missing_dependency_is_never_treated_as_met(self):
         self.lock.close()
         atomic(self.root / "outbox" / "proj.json", dict(id="proj", pr=PR, generation="op", kind="projection",
@@ -1204,20 +816,6 @@ class ReviewStore(unittest.TestCase):
         self.store.drain(StubAdapter(self.root))
         self.assertFalse(self.store.has_receipt("proj"))
 
-    def test_tombstones_and_accepted_generation_are_independent(self):
-        self.accept()
-        page = "page:end/latest"
-        self.store.merge_membership(page, {PR: {"ticket": 2, "removed": False, "generation": 1}})
-        self.store.merge_membership(page, {PR: {"ticket": 4, "removed": True}})
-        rows = self.store.merge_membership(page, {PR: {"ticket": 3, "removed": False, "generation": 1},
-                                                        "pr:other/repo#2": {"ticket": 1, "removed": False}})
-        self.assertTrue(rows[PR]["removed"])
-        self.assertIn("pr:other/repo#2", rows)
-        rows = self.store.merge_membership(page, {PR: {"ticket": 5, "removed": False}})
-        self.assertEqual(rows[PR]["generation"], 1)
-        with self.assertRaises(ValueError):
-            self.store.merge_membership(page, {PR: {"generation": 2}})
-
     def test_delivery_ids_and_receipts_are_retained(self):
         self.assertEqual(delivery_id("pr:OWNER/REPO#01", 2, "comment", PR), delivery_id(PR, 2, "comment", PR))
         self.accept()
@@ -1226,17 +824,6 @@ class ReviewStore(unittest.TestCase):
         self.assertEqual(len(list((self.root / "receipts").glob("*.json"))), 3)
         self.store.recover()
         self.assertFalse(list((self.root / "outbox").glob("*.json")))
-
-    def test_operation_journal_recovers_without_an_acceptance(self):
-        ident = self.store.journal("run", "discovery", PR, [{"kind": "publish", "target": "page:end/a", "gate": "page"}])
-        # the controller died between the journal and its fan-out
-        for path in (self.root / "outbox").glob("*.json"):
-            path.unlink()
-        self.lock.close()
-        self.store.recover()
-        self.assertEqual(read(next((self.root / "outbox").glob("*.json")))["generation"], ident)
-        self.store.drain(StubAdapter(self.root))
-        self.assertEqual(len(list((self.root / "receipts").glob("*.json"))), 1)
 
     def test_evidence_is_persisted_before_promotion_even_after_a_crash(self):
         claim = complete_claim(self.store, self.lock)
@@ -1384,29 +971,6 @@ class ReviewStore(unittest.TestCase):
         claim = complete_claim(self.store, self.lock)
         self.assertEqual(claim["generation"], 2)
 
-    def test_membership_crashes_replay_the_journal_and_preserve_tombstones(self):
-        self.lock.close()
-        page = "page:end/label"
-        for boundary in ("membership_file", "membership_rename", "membership_fsync"):
-            with self.subTest(boundary=boundary):
-                store = Store(self.root / boundary)
-                store.journal("run", "discovery", PR, [{"kind": "projection", "target": page, "gate": "page",
-                                                        "patches": {PR: {"ticket": 1, "removed": False}}}])
-                store.recover()
-                def crash(point):
-                    if point == boundary:
-                        raise Crash()
-                store.crash = crash
-                with self.assertRaises(Crash):
-                    store.drain(StubAdapter(store.root))
-                store.crash = lambda point: None
-                store.merge_membership(page, {PR: {"ticket": 2, "removed": True}})
-                store.recover()
-                store.drain(StubAdapter(store.root))
-                rows = store.merge_membership(page, {})
-                self.assertTrue(rows[PR]["removed"])
-                self.assertFalse(list((store.root / "outbox").glob("*.json")))
-
     def test_sending_old_comment_is_reconciled_before_newer_comment(self):
         self.accept()
         old_id = delivery_id(PR, 1, "comment", PR)
@@ -1461,21 +1025,9 @@ class ReviewStore(unittest.TestCase):
         self.store.drain(adapter, seconds=0)
         self.assertEqual(len(list(adapter.root.glob("*.json"))), 1)
 
-    def page_updates(self, pages, count):
-        """count undelivered projections, each with its publish, on each page."""
-        for page in pages:
-            for n in range(count):
-                name = "%s-%03d" % (page[-1], n)
-                common = dict(pr="pr:o/r#%d" % (n % 10 + 1), generation="op" + name, gate="page", target=page,
-                              state="owed", failures=0, next_attempt=0, configuration={"large": "x" * 1000})
-                atomic(self.root / "outbox" / ("j%s.json" % name), dict(
-                    common, id="j" + name, kind="projection",
-                    patches={common["pr"]: dict(ticket=n + 1, removed=False, progress="deferred")}))
-                atomic(self.root / "outbox" / ("p%s.json" % name), dict(
-                    common, id="p" + name, kind="publish", dependencies=["j" + name]))
-
     def test_reading_a_large_outbox_does_not_use_up_the_pass(self):
-        self.page_updates(["page:end/a"], 3)
+        atomic(self.root / "outbox" / "report.json", dict(id="report", pr=PR, generation=1, kind="publish", retained=True,
+                                                          target="page:end/a", state="owed", failures=0, next_attempt=0))
         self.lock.close()
         late, real, reading = [0], time.monotonic, self.store.outbox
         def outbox():
@@ -1486,206 +1038,33 @@ class ReviewStore(unittest.TestCase):
             self.store.drain(StubAdapter(self.root), limit=1)
         self.assertTrue(list((self.root / "receipts").glob("*.json")))
 
-    def test_a_reviews_deliveries_and_every_page_go_before_a_pages_backlog(self):
-        self.page_updates(["page:end/a", "page:end/b", "page:end/c"], 40)
-        atomic(self.root / "outbox" / "zcomment.json", dict(
-            id="zcomment", pr=PR, generation=1, kind="comment", target=PR, state="owed", failures=0, next_attempt=0))
-        chosen = self.store.delivery_snapshot(limit=7)
-        self.assertEqual([x["id"][:2] for x in chosen], ["zc", "ja", "jb", "jc", "pa", "pb", "pc"])
-
     def test_comments_behind_one_in_flight_do_not_fill_the_batch(self):
-        self.page_updates(["page:end/a"], 1)
+        atomic(self.root / "outbox" / "report.json", dict(
+            id="report", pr="pr:o/r#99", generation=1, kind="publish", target="page:end/a", retained=True,
+            state="owed", failures=0, next_attempt=0))
         for n in range(1, 21):
             for generation, state in ((1, "uncertain"), (2, "owed")):
                 atomic(self.root / "outbox" / ("c%d-%d.json" % (n, generation)), dict(
                     id="c%d-%d" % (n, generation), pr="pr:o/r#%d" % n, generation=generation, kind="comment",
                     target="pr:o/r#%d" % n, state=state, failures=5 if state == "uncertain" else 0, next_attempt=0))
-        self.assertEqual([x["id"] for x in self.store.delivery_snapshot(limit=10)], ["ja-000", "pa-000"])
+        self.assertEqual([x["id"] for x in self.store.delivery_snapshot(limit=10)], ["report"])
         # nor can a hundred that fail for any other reason keep the pages out
         for path in (self.root / "outbox").glob("c*-1.json"):
             unlink(path)
-        self.assertIn("ja-000", [x["id"] for x in self.store.delivery_snapshot(limit=10)])
-
-    def test_folded_projections_merge_in_the_order_observed(self):
-        for name, ticket, progress in (("a", 2, "discovery"), ("b", 1, "deferred"), ("c", 3, "discovery")):
-            atomic(self.root / "outbox" / (name + ".json"), dict(
-                id=name, pr=PR, generation="op", kind="projection", gate="page", target="page:end/a", state="owed",
-                failures=0, next_attempt=0, patches={PR: dict(ticket=ticket, removed=False, progress=progress)}))
-        self.lock.close()
-        self.store.drain(StubAdapter(self.root), limit=1)
-        row = self.store.merge_membership("page:end/a", {})[PR]
-        self.assertEqual((row["ticket"], row["progress"]), (3, "deferred"))
-
-    def test_a_scan_of_a_large_outbox_stops_at_its_deadline(self):
-        self.page_updates(["page:end/b"], 5)
-        atomic(self.root / "outbox" / "z.json", dict(
-            id="z", pr=PR, generation="op", kind="publish", gate="page", target="page:end/a", state="owed",
-            failures=0, next_attempt=0))
-        seen, real = [], self.store.outbox
-        self.store.outbox = lambda: (seen.append(1) or x for x in real())
-        self.assertEqual(self.store.page_batch(read(self.root / "outbox" / "z.json"), StubAdapter(self.root),
-                                               time.monotonic() - 1), [])
-        self.assertEqual(len(seen), 1)
-
-    def test_a_retired_pr_leaves_the_pages_waiting_publish_to_the_others(self):
-        self.page_updates(["page:end/a"], 2)
-        rows = {"pr:o/r#%d" % n: dict(ticket=0, removed=False) for n in (1, 2)}
-        self.store.merge_membership("page:end/a", rows)
-        self.lock.close()
-        def retire(pr):
-            child = python((BIN / "review-retire.py").read_text(), "--data", self.root, "--reason", "gone",
-                           "page:end/a", pr)
-            self.assertEqual(child.wait(), 0)
-            return sorted(p.stem for p in (self.root / "outbox").glob("*.json"))
-        self.assertEqual(retire("pr:o/r#1"), ["ja-001", "pa-000", "pa-001"])
-        # one about to join the page counts as on it
-        atomic(self.root / "outbox" / "join.json", dict(read(self.root / "outbox" / "ja-001.json"), id="join", pr=PR))
-        self.assertEqual(retire("pr:o/r#2"), ["join", "pa-000", "pa-001"])
-        unlink(self.root / "outbox" / "join.json")
-        # as does one whose projection is journalled but not yet queued
-        atomic(self.root / "outbox" / "pjoin.json", dict(read(self.root / "outbox" / "pa-001.json"), id="pjoin",
-                                                          pr=PR, dependencies=["not-yet-queued"]))
-        self.assertEqual(retire("pr:o/r#2"), ["pjoin"])
-        unlink(self.root / "outbox" / "pjoin.json")
-        self.assertEqual(retire("pr:o/r#2"), [])
-
-    def test_a_pages_backlog_is_delivered_by_one_write_and_one_upload(self):
-        self.page_updates(["page:end/a"], 60)
-        # merged out of order: a later removal stands, and one bad entry is only its own trouble
-        atomic(self.root / "outbox" / "a-last.json", dict(
-            read(self.root / "outbox" / "ja-000.json"), id="a-last",
-            patches={"pr:o/r#1": dict(ticket=99, removed=True)}))
-        atomic(self.root / "outbox" / "jbad.json", dict(
-            read(self.root / "outbox" / "ja-000.json"), id="jbad", patches={PR: dict(ticket=1, removed=False, generation=7)}))
-        self.lock.close()
-        writes, uploads, adapter = [], [], StubAdapter(self.root)
-        real, deliver = self.store.write_membership, adapter.deliver
-        self.store.write_membership = lambda *args: writes.append(1) or real(*args)
-        adapter.deliver = lambda entry, deadline: uploads.append(entry["id"]) or deliver(entry, deadline)
-        self.store.drain(adapter)
-        self.assertEqual(uploads, [])       # never without the one that failed
-        self.assertEqual([p.stem for p in (self.root / "outbox").glob("j*.json")], ["jbad"])
-        self.assertEqual(read(self.root / "outbox" / "jbad.json")["quarantined"], 1)
-        self.assertEqual(len(writes), 1)
-        rows = self.store.merge_membership("page:end/a", {})
-        self.assertEqual((rows["pr:o/r#1"]["ticket"], rows["pr:o/r#1"]["removed"]), (99, True))
-        self.assertEqual(rows["pr:o/r#10"]["ticket"], 60)
-        # its publishes wait for the repair, as before, then share one upload
-        unlink(self.root / "outbox" / "jbad.json")
-        self.store.drain(adapter)
-        self.assertEqual(len(uploads), 1)
-        self.assertEqual(list((self.root / "outbox").glob("*.json")), [])
-
-    def test_a_slow_scan_leaves_a_fold_time_to_merge_what_it_found(self):
-        self.page_updates(["page:end/a"], 20)
-        self.lock.close()
-        late, real, reading = [0], time.monotonic, self.store.outbox
-        def outbox():
-            for item in reading():
-                yield item
-            late[0] += 100
-        self.store.outbox = outbox
-        with patch("review_store.time.monotonic", lambda: real() + late[0]):
-            self.store.BATCH_SECONDS = 50
-            self.store.drain(StubAdapter(self.root), limit=1)
-        self.assertEqual(self.receipted("j"), ["ja-%03d" % n for n in range(20)])
-
-    def test_a_ledger_that_cannot_be_written_never_strands_a_projection(self):
-        self.page_updates(["page:end/a"], 3)
-        self.lock.close()
-        receipts, self.store.receipts = self.store.receipts, Mock(side_effect=OSError("ledger busy"))
-        for _ in range(8):
-            for path in (self.root / "outbox").glob("j*.json"):
-                atomic(path, dict(read(path), next_attempt=0))
-            self.store.drain(StubAdapter(self.root), limit=1)
-        self.store.receipts = receipts
-        for path in (self.root / "outbox").glob("j*.json"):
-            atomic(path, dict(read(path), next_attempt=0))
-        self.assertGreater(max(read(p)["failures"] for p in (self.root / "outbox").glob("j*.json")), 5)
-        self.store.drain(StubAdapter(self.root))
-        self.assertEqual(list((self.root / "outbox").glob("*.json")), [])
-
-    def test_a_fold_takes_the_oldest_even_before_the_entry_selected(self):
-        for name, ticket, progress in (("a", 3, "discovery"), ("b", 2, "deferred"), ("c", 1, "discovery")):
-            atomic(self.root / "outbox" / (name + ".json"), dict(
-                id=name, pr=PR, generation="op", kind="projection", gate="page", target="page:end/a", state="owed",
-                failures=0, next_attempt=0, created=ticket,
-                patches={PR: dict(ticket=ticket, removed=False, progress=progress)}))
-        self.lock.close()
-        self.store.FOLD = 2
-        self.store.drain(StubAdapter(self.root), limit=1)
-        self.assertEqual(self.receipted(""), ["b", "c"])
-        self.store.drain(StubAdapter(self.root), limit=1)
-        row = self.store.merge_membership("page:end/a", {})[PR]
-        self.assertEqual((row["ticket"], row["progress"]), (3, "deferred"))
-
-    def test_a_projection_a_fold_cannot_read_holds_its_page(self):
-        self.page_updates(["page:end/a"], 3)
-        self.lock.close()
-        real = self.store._merge_membership
-        def merge(lock, page, patches, *args, **kw):
-            if "pr:o/r#2" in patches:
-                raise OSError("input/output error")
-            return real(lock, page, patches, *args, **kw)
-        self.store._merge_membership = merge
-        adapter = StubAdapter(self.root)
-        adapter.deliver = Mock(side_effect=AssertionError("no upload"))
-        self.store.drain(adapter)
-        self.assertEqual(self.receipted(""), ["ja-000", "ja-002"])
-
-    def test_a_settled_projection_a_crash_brought_back_does_not_hold_its_page(self):
-        self.page_updates(["page:end/a"], 1)
-        path = self.root / "outbox" / "ja-000.json"
-        entry = dict(read(path), quarantined=2, failures=9)
-        self.store.receipt(entry, "superseded")
-        atomic(path, entry)
-        self.assertEqual([x["id"] for x in self.store.delivery_snapshot()], ["pa-000"])
-        self.assertEqual((self.store.held_pages, path.exists()), (set(), False))
-
-    def test_publishes_of_held_pages_do_not_crowd_out_their_repairs(self):
-        for n in range(10):
-            page = "page:end/%d" % n
-            common = dict(pr=PR, generation="op", gate="page", target=page, state="owed", failures=0)
-            atomic(self.root / "outbox" / ("j%d.json" % n), dict(
-                common, id="j%d" % n, kind="projection", quarantined=1, next_attempt=1,
-                patches={PR: dict(ticket=1, removed=False)}))
-            atomic(self.root / "outbox" / ("p%d.json" % n), dict(common, id="p%d" % n, kind="publish", next_attempt=0))
-        self.assertEqual([x["kind"] for x in self.store.delivery_snapshot(limit=10)], ["projection"] * 10)
-
-    def test_a_malformed_neighbour_does_not_quarantine_the_projection_folding(self):
-        self.page_updates(["page:end/a"], 2)
-        atomic(self.root / "outbox" / "jbad.json", dict(read(self.root / "outbox" / "ja-000.json"), id="jbad",
-                                                         dependencies=[17]))
-        self.lock.close()
-        self.store.drain(StubAdapter(self.root))
-        self.assertEqual(self.receipted("j"), ["ja-000", "ja-001"])
+        self.assertIn("report", [x["id"] for x in self.store.delivery_snapshot(limit=10)])
 
     def test_a_comment_wrongly_gated_on_a_page_does_not_stop_the_drain(self):
-        self.page_updates(["page:end/a"], 1)
+        atomic(self.root / "outbox" / "report.json", dict(id="report", pr=PR, generation=1, kind="publish", retained=True,
+                                                          target="page:end/a", state="owed", failures=0, next_attempt=0))
         atomic(self.root / "outbox" / "bad.json", dict(id="bad", kind="comment", gate="page", target="page:end/a",
                                                        state="uncertain", generation=1, failures=0, next_attempt=0))
-        self.assertIn("ja-000", [x["id"] for x in self.store.delivery_snapshot()])
-
-    def test_a_crash_between_folded_receipts_loses_no_projection(self):
-        self.page_updates(["page:end/a"], 5)
-        self.lock.close()
-        receipts = []
-        def crash(point):
-            if point == "outbox_removed":
-                receipts.append(point)
-                if len(receipts) == 2:
-                    raise Crash(point)
-        self.store.crash = crash
-        with self.assertRaises(Crash):
-            self.store.drain(StubAdapter(self.root), limit=1)
-        self.store = Store(self.root)
-        self.assertEqual(len(self.store.merge_membership("page:end/a", {})), 5)
-        self.store.drain(StubAdapter(self.root))
-        self.assertEqual(list((self.root / "outbox").glob("*.json")), [])
+        self.assertIn("report", [x["id"] for x in self.store.delivery_snapshot()])
 
     def test_the_outbox_is_held_light_and_read_again_only_when_changed(self):
         import review_store
-        self.page_updates(["page:end/a"], 2)
+        for ident in ("ja-000", "ja-001", "pa-000", "pa-001"):
+            atomic(self.root / "outbox" / (ident + ".json"), dict(id=ident, pr=PR, kind="publish", failures=0,
+                                                                  configuration={"large": "x" * 1000}))
         reads = []
         with patch.object(review_store, "read", lambda path, *args: reads.append(Path(path).stem) or read(path, *args)):
             entries = lambda: {p.stem: x for p, x, _ in self.store.outbox()}
@@ -1743,7 +1122,7 @@ class ReviewStore(unittest.TestCase):
     def test_destination_gate_is_held_through_the_receipt(self):
         claim = complete_claim(self.store, self.lock)
         page = "page:end/a"
-        self.store.accept(self.lock, PR, claim, [{"kind": "publish", "target": page}])
+        self.store.accept(self.lock, PR, claim, [{"kind": "publish", "target": page, "retained": True}])
         self.lock.close()
         checks = []
         def check():

@@ -19,7 +19,7 @@ from review_store import Store, StubAdapter, atomic, delivery_id, digest, mkdir,
 import review_metrics
 from review_discovery import Discovery, LABELS
 from review_github import GitHub, RateLimited
-from review_delivery import Delivery, delivery_settings
+from review_delivery import Delivery
 from review_checkout import release as release_checkout
 from review_inference import prepare as prepare_inference
 
@@ -50,15 +50,6 @@ def scaled_wall(base, diff):
 
 DISCOVERY_RETRY = 60
 
-# A page busy at a projection (the drain uploading it) is waited for, up to
-# PAGE_WAIT seconds per projection, before journalling. A page still busy at
-# the end is not waited for again for PAGE_WAIT_COOLDOWN seconds. Waiting
-# spends at most PAGE_WAIT_SHARE of the controller's time, after a burst of
-# PAGE_WAIT_BURST seconds.
-PAGE_WAIT = 2.0
-PAGE_WAIT_COOLDOWN = 10
-PAGE_WAIT_SHARE = 0.25
-PAGE_WAIT_BURST = 10.0
 
 # attempt errors that mean the payload never started
 STARVED = ("account deadline", "permit deadline")
@@ -106,16 +97,6 @@ def phase_record(phases):
                 for mode, summary in phase["summaries"].items()
             }
     return record
-
-
-def page_kind(target):
-    """A page's kind, for metrics: followup, dated, retained or label."""
-    path = canonical(target)[5:].split("/", 1)[-1]
-    if "followups/" in path:
-        return "followup"
-    if re.search(r"(^|/)\d{4}[-_]\d{2}[-_]\d{2}(/|$)", path):
-        return "dated"
-    return "retained" if "PRReviews/" in path else "label"
 
 
 def refresh(candidate):
@@ -179,6 +160,7 @@ class Supervisor:
         review_metrics.context(process="controller", run=self.directory.name, data=str(self.store.root))
         self.last_metrics = time.monotonic()
         self.lock = None
+        self.observed = []          # notes for pages, not yet written
         self.owned = {}
         self.children = []
         self.next_claim = {}
@@ -249,200 +231,70 @@ class Supervisor:
         self.presentation()
         atomic(self.directory / "run.json", self.config)
 
-    def phase_name(self, phase):
-        return phase + (
-            ":followup"
-            if self.config.get("mode") == "all" and "followup" in self.config.get("phases", {})
-            else ""
-        )
-
     def project(self, candidate, phase, generation=None):
-        root = self.config["configuration"].get("routing_root")
-        pause = None
-        if root and candidate["pr"] not in self.owned:
-            # A controller can appear after a handoff's finite process scan.
-            # Its queued/discovery projections are admission too: hold a short
-            # shared fence while checking ownership and creating their intents.
-            pause = try_lock(self.store.locks, "pause", shared=True)
-            if pause is None:
-                return
-        try:
-            if root:
-                from review_routing import load, owner
-                if owner(load(root), candidate.get("mode", self.config["mode"]), candidate["repository"]) != "new":
-                    return
-            self._project(candidate, phase, generation)
-        finally:
-            if pause:
-                pause.close()
-
-    def _project(self, candidate, phase, generation=None):
-        pr = candidate["pr"]
-        step = phase.split("-")[0]
+        """Note what this run has seen or done of a PR, for the pages listing
+        it. record() writes the notes, many in one transaction."""
         patch = {
             "ticket": candidate.get("observation", self.config["observation"]),
             "ci": candidate.get("ci"),
             "progress": phase,
-            # no candidate here: it carries the whole diff and thread, nothing
-            # reads it from a page's rows, and every projection rewrote it
             "removed": candidate.get("classification") == "DROPPED",
         }
         if generation is not None:
             patch["generation"] = generation
-        intents = []
-        if phase != "discovery":
-            phase += "-" + str(patch["ticket"]) + "-" + str(generation or 0)
-        operation = digest([self.run_id, self.phase_name(phase), pr])
-        for target in dict.fromkeys(candidate.get("destinations", [])):
-            target = canonical(target)
-            intents.append(
-                {
-                    "kind": "projection",
-                    "target": target,
-                    "gate": "page",
-                    "patches": {
-                        pr: dict(
-                            patch,
-                            removed=candidate.get("membership_removed", {}).get(
-                                target, patch["removed"]
-                            ),
-                        )
-                    },
-                    "configuration": delivery_settings(self.config["configuration"]),
-                }
-            )
-            intents.append(
-                {
-                    "kind": "publish",
-                    "target": target,
-                    "gate": "page",
-                    "configuration": delivery_settings(self.config["configuration"]),
-                    "dependencies": [delivery_id(pr, operation, "projection", target)],
-                }
-            )
-        journalled = (self.store.root / "operations"
-                      / (digest([self.run_id, self.phase_name(phase), canonical(pr)]) + ".json"))
-        if journalled.exists():
-            # Already journalled, perhaps with some destinations left out:
-            # never rebuilt, since recovery fans out what is stored.
+        gone = False
+        for target in dict.fromkeys(map(canonical, candidate.get("destinations", []))):
+            removed = candidate.get("membership_removed", {}).get(target, patch["removed"])
+            self.observed.append((candidate, target, dict(patch, removed=removed)))
+            gone |= bool(removed)
+        if gone and phase != "discovery":
+            # known only from this look: a run resumed too late to look again
+            # would list the PR for good
+            self.record()
+
+    def record(self, wait=0, final=False):
+        """Write the notes. Those that cannot be written yet, as while admission
+        is paused, are kept for later. At the end of a run they are dropped, and
+        the next sweep looks again."""
+        if not self.observed:
             return
-        if intents:
-            # An observation or outcome whose page, as last verified uploaded,
-            # already shows exactly what it would show now is merged
-            # directly, its ticket still fencing older queued observations,
-            # and journals nothing. So is one whose page has a publish from
-            # this run still waiting, which will show it. Anything else
-            # journals a projection and publish.
-            kept = []
-            # in place, so no observation can overtake another
-            deadline = time.monotonic() + PAGE_WAIT
-            for projection, publish in zip(intents[::2], intents[1::2]):
-                examined = self.examine(projection["target"], pr, projection["patches"][pr], deadline)
-                review_metrics.count("local", "projection %s %s %s" % (
-                    step, page_kind(projection["target"]),
-                    "merged" if examined in ("unchanged", "queued") else "journalled " + examined))
-                if examined not in ("unchanged", "queued"):
-                    kept += [projection, publish]
-            intents = kept
-        if intents:
-            intents.extend(self.landing_intents(pr, operation, intents, gate="page"))
-            review_metrics.count("local", "intents journalled " + step, n=len(intents))
-            ident = self.store.journal(self.run_id, self.phase_name(phase), pr, intents)
-            for intent in intents:
-                if intent["kind"] == "publish":
-                    self.__dict__.setdefault("_page_publish", {})[intent["target"]] = delivery_id(
-                        pr, ident, "publish", intent["target"])
-
-    def publish_waiting(self, target):
-        """Whether the publish this run last journalled for a page is still to
-        start: it will render the page as it is then. Caller holds the page,
-        as a delivery does throughout."""
-        ident = self.__dict__.get("_page_publish", {}).get(target)
-        entry = read(self.store.root / "outbox" / (ident + ".json")) if ident else None
-        return bool(entry) and entry.get("state") == "owed" and not self.store.has_receipt(ident)
-
-    def destination(self, target):
-        """Where a page is published under this run's frozen configuration,
-        in the form delivery records (Publication.destination)."""
-        from urllib.parse import quote
-        endpoint, path = canonical(target)[5:].split("/", 1)
-        configured = self.config["configuration"].get("endpoints", {}).get(endpoint, {})
-        return [configured.get("publish") or os.environ.get("REVIEW_PUBLISH"),
-                (configured.get("url") or "").rstrip("/") + "/" + quote(path, safe="/")]
-
-    def view(self, row, pr):
-        """What a page would show for this row now, by the renderer's own model."""
-        from review_render import bundle_at, comment_receipts, row_view
-        bundle = bundle_at(self.store, pr, row["generation"]) if row and row.get("generation") is not None else None
-        return row_view(row, bundle, self.store.claim(pr), comment_receipts(self.store, bundle),
-                        read(self.store.root / "legacy-facts.json", {}) if bundle and bundle.get("legacy") else None)
-
-    def examine(self, target, pr, patch, deadline=None):
-        """Returns "unchanged" when an observation was merged directly: the page's
-        last verified upload already shows exactly what it would show now,
-        at this destination. Recorded by delivery from the render it
-        uploaded, never from intent, so a delayed or failed publish cannot
-        make it match. The rows compared are exactly the rows written.
-        "queued" when it was merged for a publish of the page already waiting.
-        Otherwise why it must be journalled: "changed", "busy" or "error".
-        A busy page is waited for until deadline, within PAGE_WAIT's limits."""
-        cold = self.__dict__.setdefault("_page_cold", {})
-        now = time.monotonic()
-        bucket = self.__dict__.setdefault("_page_wait", [PAGE_WAIT_BURST, now])
-        bucket[:] = [min(PAGE_WAIT_BURST, bucket[0] + PAGE_WAIT_SHARE * (now - bucket[1])), now]
-        limit = None
+        root = self.config["configuration"].get("routing_root")
+        pause = None
+        if root and any(c["pr"] not in self.owned for c, _, _ in self.observed):
+            # A controller can appear after a handoff's finite process scan.
+            # Its observations are admission too: hold a short shared fence
+            # while checking ownership and writing them.
+            pause = (acquire(self.store.locks, "pause", time.monotonic() + wait, shared=True) if wait
+                     else try_lock(self.store.locks, "pause", shared=True))
+            if pause is None:
+                if final:
+                    print("pages: admission paused, %d notes dropped" % len(self.observed), file=sys.stderr)
+                    self.observed = []
+                return
         try:
-            lock = try_lock(self.store.locks, target)
-            if (lock is None and deadline is not None and bucket[0] > 0
-                    and cold.get(target, 0) <= now < deadline):
-                limit = min(deadline, now + bucket[0])
-                try:
-                    lock = acquire(self.store.locks, target, limit)
-                except OSError:
-                    return "error"
-                finally:
-                    bucket[0] -= time.monotonic() - now
-        except RuntimeError:
-            return "error"
-        if lock is None:
-            if limit is not None:
-                review_metrics.count("local", "projection wait timed out")
-            else:
-                # why it was not waited for: the first that applies
-                review_metrics.count("local", "projection not waited: " + (
-                    "no deadline" if deadline is None
-                    else "deadline spent" if now >= deadline
-                    else "cooldown" if cold.get(target, 0) > now
-                    else "budget empty"))
-            if limit is not None and limit == deadline:     # not when only the budget ran out
-                cold[target] = time.monotonic() + PAGE_WAIT_COOLDOWN
-            return "busy"
-        try:
-            with lock:
-                rows = self.store._merge_membership(lock, target, {pr: patch}, write=False)
-                published = rows.get(pr, {}).get("published") or {}
-                epoch = read(self.store.root / "pages" / digest(canonical(target)) / "epoch.json", 0)
-                stub = self.config.get("stub")
-                # still the page's latest upload attempt, to this destination
-                # (the stub adapter records neither epoch nor destination)
-                current = (published.get("epoch") == epoch or (stub and published.get("epoch") is None)) and (
-                    published.get("destination") == self.destination(target)
-                    or (stub and published.get("destination") is None))
-                if published and current and published.get("view") == self.view(rows.get(pr), pr):
-                    self.store.write_membership(lock, target, rows)
-                    review_metrics.count("local", "projection merged unchanged")
-                    if limit is not None:
-                        review_metrics.count("local", "projection merged after wait")
-                    return "unchanged"
-                if self.publish_waiting(target):
-                    self.store.write_membership(lock, target, rows)
-                    review_metrics.count("local", "projection merged for a waiting publish")
-                    return "queued"
-                review_metrics.count("local", "projection journalled")
-                return "changed"
-        except Exception as error:      # any doubt: journal, as before
-            print("projection: %s on %s not examined: %s" % (pr, target, str(error)[:200]), file=sys.stderr)
-            return "error"
+            if root:
+                from review_routing import load, owner
+                routing = load(root)
+            changes = [(target, c["pr"], patch, self.page_settings(target)) for c, target, patch in self.observed
+                       if not root or owner(routing, c.get("mode", self.config["mode"]), c["repository"]) == "new"]
+            try:
+                failed = dict(self.store.pages.observe(changes))
+            except OSError as error:            # the database, for everyone
+                failed = dict.fromkeys((pr for _, pr, _, _ in changes), error)
+            for pr, error in failed.items() if final else ():
+                print("pages: %s not recorded: %s" % (pr, str(error)[:200]), file=sys.stderr)
+            review_metrics.count("local", "page observations", n=len(changes))
+            self.observed = [] if final else [o for o in self.observed if canonical(o[0]["pr"]) in failed]
+        finally:
+            if pause:
+                pause.close()
+
+    def page_settings(self, target):
+        """All that uploading a page depends on, of this run's settings."""
+        config = self.config["configuration"]
+        endpoint = target[5:].split("/", 1)[0]
+        endpoints = {k: v for k, v in config.get("endpoints", {}).items() if k == endpoint}
+        return dict(endpoints=endpoints, **{k: config[k] for k in ("frozen_inputs",) if config.get(k)})
 
     def generation_receipts(self, pr, generation):
         """The receipts of one generation's publishes, comment and board sync,
@@ -457,7 +309,7 @@ class Supervisor:
             if bundle is None:
                 return []           # claimed, not yet accepted: look again next save
             cache[key] = dict(ids=[i["id"] for i in bundle.get("intents", [])
-                                   if i["kind"] in ("publish", "comment", "board")], found={})
+                                   if i["kind"] in ("comment", "board") or i.get("retained")], found={})
         entry = cache[key]
         for ident in entry["ids"]:
             if ident not in entry["found"]:
@@ -473,6 +325,7 @@ class Supervisor:
             self.last_metrics = now
         if not force and now - self.last_save < 3:
             return
+        self.record()
         # Only the receipts each PR's generation names: indexing every
         # receipt in the store cost a controller two minutes at start, and
         # grew with every delivery ever made.
@@ -1182,7 +1035,6 @@ class Supervisor:
 
     def intents(self, candidate, generation):
         pr = candidate["pr"]
-        targets = list(candidate.get("destinations", []))
         endpoint = (
             "stub"
             if self.config["stub"]
@@ -1195,29 +1047,17 @@ class Supervisor:
             candidate["number"],
             generation,
         )
-        targets.append(retained)
-        intents = [
-            {"kind": "publish", "target": canonical(t), "retained": t == retained}
-            for t in dict.fromkeys(targets)
-        ]
-        publication_ids = [delivery_id(pr, generation, "publish", x["target"]) for x in intents]
+        report = canonical(retained)
+        intents = [{"kind": "publish", "target": report, "retained": True}]
         comment = {
             "kind": "comment",
             "target": pr,
-            "dependencies": publication_ids,
+            "dependencies": [delivery_id(pr, generation, "publish", report)],
             "payload": {"report": retained},
             "outcome": "posted" if candidate.get("post", False) else "not_applicable",
         }
         intents.append(comment)
         if not self.config["stub"]:
-            for target in dict.fromkeys(candidate.get("destinations", [])):
-                intents.append(
-                    {
-                        "kind": "annotation",
-                        "target": canonical(target),
-                        "dependencies": [delivery_id(pr, generation, "comment", pr)],
-                    }
-                )
             intents.append(
                 {
                     "kind": "deprecate",
@@ -1234,59 +1074,7 @@ class Supervisor:
                 "dependencies": [delivery_id(pr, generation, "comment", pr)],
             }
         )
-        operation = digest([self.run_id, self.phase_name("discovery"), pr])
-        # Discovery can skip journalling a PR (pause fence busy, PR not new-
-        # owned then); a dependency on its projection would never settle and
-        # held the PR's publishes and comment for good.
-        # per intent: discovery may have journalled only some destinations
-        stored = read(self.store.root / "operations" / (operation + ".json"), {})
-        discovered = {i["id"] for i in stored.get("intents", [])}
-        for target in candidate.get("destinations", []):
-            target = canonical(target)
-            dependency = delivery_id(pr, operation, "projection", target)
-            intents.append(
-                {
-                    "kind": "projection",
-                    "target": target,
-                    "patches": {pr: {"generation": generation}},
-                    "dependencies": [dependency] if dependency in discovered
-                    or self.store.has_receipt(dependency)
-                    or (self.store.root / "outbox" / (dependency + ".json")).exists() else [],
-                }
-            )
-            for intent in intents:
-                if intent["kind"] == "publish" and intent["target"] == target:
-                    intent["dependencies"] = [delivery_id(pr, generation, "projection", target)]
-        intents.extend(self.landing_intents(pr, generation, intents))
         return intents
-
-    def landing_intents(self, pr, generation, intents, gate=None):
-        import re
-
-        if self.config["stub"]:
-            return []
-        destinations = {}
-        for intent in intents:
-            match = re.fullmatch(
-                r"(page:[^/]+/DevCallReviews/\d{4}[-_]\d{2}[-_]\d{2})/[^/]+/devcall_pr_reviews.html",
-                intent["target"],
-            )
-            if intent["kind"] == "publish" and match:
-                target = match[1] + "/devcall_pr_reviews.html"
-                destinations.setdefault(target, []).append(
-                    delivery_id(pr, generation, "publish", intent["target"])
-                )
-        return [
-            dict(
-                kind="publish",
-                target=target,
-                landing=True,
-                dependencies=dependencies,
-                configuration=delivery_settings(self.config["configuration"]),
-                **({"gate": gate} if gate else {}),
-            )
-            for target, dependencies in destinations.items()
-        ]
 
     def setup_adapters(self):
         cfg = self.config["configuration"]
@@ -1334,6 +1122,9 @@ class Supervisor:
         modes = (
             LABELS if phase == "labels" else [self.config["mode"] if phase == "initial" else phase]
         )
+        # discovery reads who is listed
+        self.record(wait=5)
+
         def discover(mode):
             # a failed discovery (GitHub or the network down for a moment) is
             # tried twice more a minute apart, then that mode is left empty
@@ -1540,6 +1331,7 @@ class Supervisor:
                 prs=summary_states(self.states), phases=phase_record(self.config.get("phases", {})),
                 delivery_deferred=[entry["id"] for entry in self.startup_delivery],
                 attempts=[str(p.parent) for p in (self.directory / "attempts").glob("*/job.json")]))
+            self.store.pages.owed()         # a store not yet imported stops here
             self.setup_adapters()
             os.environ["REVIEW_GUARDIAN_PLAIN"] = "1" if self.config["plain_guardians"] else "0"
             atomic(self.directory / "startup-runs.json", self.startup_runs)
@@ -1583,6 +1375,7 @@ class Supervisor:
                             phase.update(state="complete", outcomes=dict(self.states))
                         phase["summaries"] = self.phase_summaries(phase)
                     atomic(self.directory / "run.json", self.config)
+                    self.record(wait=5, final=True)
                     break
                 for child in self.children:
                     child.poll()

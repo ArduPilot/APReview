@@ -20,7 +20,8 @@ from review_guardian import alive, cleanup_attempt
 from review_lock import acquire, pages, try_lock
 from review_render import Renderer
 from review_routing import load, owner
-from review_store import Store, atomic, bundle_digest, delivery_id, read, unlink
+from review_pages import listing
+from review_store import Store, atomic, bundle_digest, read, unlink
 
 
 def legacy_busy(data, references, work=None):
@@ -52,19 +53,16 @@ def legacy_busy(data, references, work=None):
 def pending(data, repository=None, deadline=None):
     """Undelivered work for one repository, or for every one when None."""
     prefix = "pr:" + (repository.lower() + "#" if repository else "")
-    # A crash can leave a committed journal/bundle before outbox fan-out. An
-    # empty outbox alone is not a fence against its next recovery controller.
+    # A crash can leave a committed bundle before its outbox entries. An empty
+    # outbox alone is not a fence against its next recovery controller.
     store = Store(data)
-    operations = [read(p) for p in Path(data).glob("operations/*.json")]
-    for operation in operations:
-        if operation.get("pr", "").startswith(prefix):
-            if any(not store.has_receipt(i["id"]) for i in operation["intents"]):
-                return True
+    if store.pages.owed():          # shared by every repository
+        return True
     results = Path(data) / "results"
     for path in (results / repository).glob("*/current") if repository else results.glob("*/*/*/current"):
         pr = "pr:" + path.parent.parent.parent.name + "/" + path.parent.parent.name + "#" + path.parent.name
         for bundle in store.chain(pr):
-            if any(not store.has_receipt(i["id"]) for i in bundle["intents"]):
+            if any(not listing(i) and not store.has_receipt(i["id"]) for i in bundle["intents"]):
                 return True
     for path in Path(data).glob("runs/*/run.json"):
         config = read(path)
@@ -76,7 +74,7 @@ def pending(data, repository=None, deadline=None):
         if alive(controller):
             rows = config.get("candidates", [])
             # An unfinished discovery has not yet proved which PRs it will
-            # project. A paused queued controller can still write page intents;
+            # list. A paused queued controller can still write them;
             # it must finish/abort before ownership transfers, not just have no
             # live guardian at this instant.
             if not rows or repository is None or any(c["repository"].lower() == repository for c in rows):
@@ -110,7 +108,7 @@ def strip_rows(raw, keys):
     return re.sub(r'<!-- reviewprs-manifest v1 [^>]*heads="([^"]*)"[^>]*-->', manifest, raw)
 
 
-def legacy_bundle(store, pr, row, target, ticket, config, key=None):
+def legacy_bundle(store, pr, row, config, key=None):
     """Generation zero: an explicitly imported legacy review, not evidence
     that four new inference passes ran successfully. Caller owns the PR."""
     repository, number = pr[3:].split("#")
@@ -119,18 +117,19 @@ def legacy_bundle(store, pr, row, target, ticket, config, key=None):
     bundle = dict(schema=1, legacy=True, pr=pr, generation=0,
                   run="legacy-import", request="legacy-import", inputs=inputs,
                   results={"reconciliation": {"section_md": row["section"]}},
-                  previous=None, intents=[
-                      dict(kind="projection", target=target,
-                           patches={pr: dict(ticket=ticket, removed=False, generation=0)}),
-                      dict(kind="publish", target=target)], selected={})
-    for intent in bundle["intents"]:
-        intent["id"] = delivery_id(pr, 0, intent["kind"], target)
+                  previous=None, intents=[], selected={})
     directory = store.pr_dir(pr) / "generations/0"
     atomic(directory / "bundle.json", bundle)
-    for intent in bundle["intents"]:
-        store.receipt(dict(intent, pr=pr, generation=0), "imported")
     atomic(store.pr_dir(pr) / "current", dict(generation=0, digest=bundle_digest(directory)))
     return bundle
+
+
+def list_pr(store, target, pr, ticket, bundle):
+    """Put an imported PR on its page. The first run to see the page says
+    where it goes, and it is then uploaded."""
+    failed = store.pages.observe([(target, pr, dict(ticket=ticket, removed=False, generation=bundle["generation"]), None)])
+    if failed:
+        raise failed[0][1]
 
 
 def import_manifest(store, repository, rows, target, config):
@@ -150,9 +149,8 @@ def import_manifest(store, repository, rows, target, config):
             if current and current["inputs"]["head"] != row["head"]:
                 raise ValueError("import conflicts with accepted head: " + pr)
             if not current:
-                current = legacy_bundle(store, pr, row, target, ticket, config)
-            store.merge_membership(target, {pr: dict(ticket=ticket, removed=False,
-                                                     generation=current["generation"])})
+                current = legacy_bundle(store, pr, row, config)
+            list_pr(store, target, pr, ticket, current)
 
 
 SHARED_LABELS = ("AIReview", "DevCallTopic", "DevCallEU")
@@ -250,12 +248,11 @@ def import_pages(store, imports, config):
                     raise RuntimeError("previous payload not empty")
                 current = store.bundle(pr)
                 if not current:
-                    current = legacy_bundle(store, pr, row, target, ticket, config, row.get("key"))
+                    current = legacy_bundle(store, pr, row, config, row.get("key"))
                 elif current.get("legacy") and current["inputs"]["head"] != row["head"]:
                     conflicts.append(dict(pr=pr, page=target, kept=current["inputs"]["head"],
                                           skipped=row["head"]))
-                store.merge_membership(target, {pr: dict(ticket=ticket, removed=False,
-                                                         generation=current["generation"])})
+                list_pr(store, target, pr, ticket, current)
     return conflicts
 
 

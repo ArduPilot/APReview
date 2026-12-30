@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from review_fixtures import BIN, PR, candidate, complete_claim, python, stop, until, workspace
 from review_lock import try_lock
-from review_store import Store, StubAdapter, atomic, digest, read
+from review_store import Store, StubAdapter, atomic, delivery_id, read
 
 SPEC = importlib.util.spec_from_file_location("review_supervisor", BIN / "review-supervisor.py")
 SUPERVISOR = importlib.util.module_from_spec(SPEC)
@@ -62,7 +62,7 @@ class ReviewSupervisor(unittest.TestCase):
         from review_fixtures import complete_claim
         with try_lock(self.store.locks, PR) as lock:
             claim = complete_claim(self.store, lock)
-            self.store.accept(lock, PR, claim, [dict(kind="publish", target="page:test/index.html")])
+            self.store.accept(lock, PR, claim, [dict(kind="publish", target="page:test/index.html", retained=True)])
         cfg = self.root / "configuration.json"
         atomic(cfg, {"quota": {"paused": True}})
         child, directory, log = self.start("quota", [candidate(2)], extra=["--config", str(cfg)])
@@ -84,7 +84,7 @@ class ReviewSupervisor(unittest.TestCase):
         child, directory, log = self.start("transferred", [candidate(destinations=["page:test/index.html"])], extra=["--config", str(cfg)])
         summary = self.finish(child, directory, log)
         self.assertEqual(summary["prs"][PR].get("reason"), "ownership transferred")
-        self.assertFalse(list((self.root / "operations").glob("*.json")))
+        self.assertEqual(self.store.pages.rows("page:test/index.html"), {})
         self.assertFalse(list((directory / "attempts").glob("*/job.json")))
 
     def test_paused_discovery_cannot_create_delivery_debt(self):
@@ -98,11 +98,10 @@ class ReviewSupervisor(unittest.TestCase):
                                                admission=.3, extra=["--config", str(cfg)])
             summary = self.finish(child, directory, log)
         self.assertEqual(summary["prs"][PR].get("reason"), "paused")
-        self.assertFalse(list((self.root / "operations").glob("*.json")))
+        self.assertEqual(self.store.pages.rows("page:test/index.html"), {})
 
     def test_imported_generation_is_retained_and_next_review_updates_its_page(self):
         from review_handoff import import_manifest
-        from review_store import digest
         pr = "pr:rsyncproject/rsync#1"
         target = "page:review/RsyncReviews/index.html"
         import_manifest(self.store, "rsyncproject/rsync",
@@ -114,9 +113,7 @@ class ReviewSupervisor(unittest.TestCase):
         chain = list(self.store.chain(pr))
         self.assertEqual([b["generation"] for b in chain], [1, 0])
         self.assertTrue(chain[-1]["legacy"])
-        membership = read(self.root / "membership" / (digest(target) + ".json"))
-        self.assertEqual(membership[pr]["generation"], 1)
-        self.assertTrue(any(i["kind"] == "publish" and i["target"] == target for i in chain[0]["intents"]))
+        self.assertEqual(self.store.pages.rows(target)[pr]["generation"], 1)
 
     def test_four_pass_order_and_independent_delivery_tracks(self):
         child, directory, log = self.start("one", [candidate(post=True, stub={"primary": {"sleep": 0.3}, "cold": {"sleep": 0.7}})])
@@ -529,6 +526,7 @@ class ReviewSupervisor(unittest.TestCase):
     def test_a_failing_discovery_is_retried_then_left_empty_not_fatal(self):
         supervisor = SUPERVISOR.Supervisor.__new__(SUPERVISOR.Supervisor)
         supervisor.config = {"phases": {}, "mode": "followup"}
+        supervisor.observed = []
         supervisor.discovery = Mock()
         supervisor.discovery.discover.side_effect = [OSError("network is unreachable"), [], ]
         with patch.object(SUPERVISOR, "DISCOVERY_RETRY", 0):
@@ -547,478 +545,58 @@ class ReviewSupervisor(unittest.TestCase):
                 pass
         self.assertEqual(supervisor.discovery.discover.call_count, 3)
 
-    def test_acceptance_waits_on_discoverys_projection_only_if_discovery_journalled_it(self):
-        supervisor = SUPERVISOR.Supervisor.__new__(SUPERVISOR.Supervisor)
-        supervisor.store = Store(self.root / "data")
-        supervisor.run_id = str(self.root / "run")
-        supervisor.config = {"stub": True, "mode": "followup", "phases": {}, "configuration": {}}
-        page = "page:stub/end/a.html"
-        c = dict(candidate(), pr=PR, destinations=[page])
-        projection = lambda: [x for x in supervisor.intents(c, 1) if x["kind"] == "projection"][0]
-        self.assertEqual(projection()["dependencies"], [])
-        supervisor.store.journal(supervisor.run_id, "discovery", PR,
-                                 [{"kind": "projection", "target": page, "gate": "page", "patches": {}}])
-        self.assertEqual(len(projection()["dependencies"]), 1)
-
-    def test_an_observation_that_changes_nothing_visible_is_merged_not_journalled(self):
-        supervisor = SUPERVISOR.Supervisor.__new__(SUPERVISOR.Supervisor)
-        supervisor.store = Store(self.root / "data")
-        supervisor.run_id = str(self.root / "run")
-        supervisor.config = {"stub": True, "mode": "followup", "phases": {}, "configuration": {},
-                             "observation": 0}
-        page = "page:stub/end/a.html"
-        ops = lambda: sorted((supervisor.store.root / "operations").glob("*.json"))
-        rows = lambda: supervisor.store.merge_membership(page, {})
-        c = dict(candidate(), pr=PR, destinations=[page], ci={"state": "success", "at": "2026-10-04T01:00"})
-        supervisor._project(dict(c, observation=1), "discovery")
-        self.assertEqual(len(ops()), 1)                 # new on the page: journalled
-        supervisor.store.drain(StubAdapter(supervisor.store.root))
-        # observed again: same CI state the same day, so the page is unchanged
-        supervisor.run_id = str(self.root / "run2")
-        supervisor._project(dict(c, observation=2, ci={"state": "success", "at": "2026-10-04T05:00"}),
-                            "discovery")
-        self.assertEqual(len(ops()), 1)
-        self.assertEqual(rows()[PR]["ticket"], 2)       # but its ticket still fences
-        # an older queued removal arriving late cannot undo it
-        supervisor.store.merge_membership(page, {PR: {"ticket": 1, "removed": True}})
-        self.assertFalse(rows()[PR]["removed"])
-        # a visible change is journalled
-        supervisor.run_id = str(self.root / "run3")
-        supervisor._project(dict(c, observation=3, ci={"state": "failure", "at": "2026-10-04T06:00"}),
-                            "discovery")
-        self.assertEqual(len(ops()), 2)
-        # and a visible change is never written ahead of its journal, so a
-        # crash before journalling leaves the change still to be made
-        self.assertEqual(rows()[PR]["ci"]["state"], "success")
-
-    def test_a_page_change_outside_membership_is_published_at_the_next_observation(self):
-        supervisor = SUPERVISOR.Supervisor.__new__(SUPERVISOR.Supervisor)
-        supervisor.store = Store(self.root / "data")
-        supervisor.run_id = str(self.root / "run")
-        supervisor.config = {"stub": True, "mode": "followup", "phases": {}, "configuration": {},
-                             "observation": 0}
-        page = "page:stub/end/a.html"
-        ops = lambda: len(list((supervisor.store.root / "operations").glob("*.json")))
-        ci = {"state": "success", "at": "2026-10-04T01:00"}
-        c = dict(candidate(), pr=PR, destinations=[page], ci=ci)
-        supervisor._project(dict(c, observation=1), "discovery")
-        supervisor.store.drain(StubAdapter(supervisor.store.root))
-        supervisor.run_id = str(self.root / "run2")
-        supervisor._project(dict(c, observation=2), "discovery")
-        self.assertEqual(ops(), 1)                       # unchanged: suppressed
-        # a claim appears after the page was published: what it shows differs
-        # from what it was last asked to show, so the next observation publishes
-        atomic(supervisor.store.pr_dir(PR) / "claim.json",
-               dict(generation=1, status="deferred", attempts=[], selected={}))
-        supervisor.run_id = str(self.root / "run3")
-        supervisor._project(dict(c, observation=3), "discovery")
-        self.assertEqual(ops(), 2)
-
-    def quiet_supervisor(self):
-        supervisor = SUPERVISOR.Supervisor.__new__(SUPERVISOR.Supervisor)
-        supervisor.store = Store(self.root / "data")
-        supervisor.run_id = str(self.root / "run0")
-        supervisor.config = {"stub": True, "mode": "followup", "phases": {}, "observation": 0,
-                             "configuration": {"endpoints": {"stub": {"publish": "A", "url": "http://a"}}}}
-        return supervisor
-
-    def observe(self, supervisor, c, n, **changes):
-        supervisor.run_id = str(self.root / ("run%d" % n))
-        before = len(list((supervisor.store.root / "operations").glob("*.json")))
-        supervisor._project(dict(c, observation=n, **changes), "discovery")
-        adapter = StubAdapter(supervisor.store.root)
-        adapter.destination_of = lambda e: supervisor.destination(e["target"])
-        supervisor.store.drain(adapter)
-        return len(list((supervisor.store.root / "operations").glob("*.json"))) - before
-
-    def test_a_row_without_a_verified_view_always_publishes(self):
-        supervisor = self.quiet_supervisor()
-        page = "page:stub/end/a.html"
-        # a row from before records existed, then a per-page removal
-        supervisor.store.merge_membership(page, {PR: {"ticket": 1, "removed": False}})
-        c = dict(candidate(), pr=PR, destinations=[page], membership_removed={page: True})
-        self.assertEqual(self.observe(supervisor, c, 2), 1)
-
-    def test_a_busy_page_journals_and_a_return_to_the_old_state_publishes(self):
-        supervisor = self.quiet_supervisor()
-        page = "page:stub/end/a.html"
-        ok, bad = {"state": "success", "at": "2026-10-04T01:00"}, {"state": "failure", "at": "2026-10-04T02:00"}
-        c = dict(candidate(), pr=PR, destinations=[page])
-        self.observe(supervisor, c, 1, ci=ok)
-        with patch.object(SUPERVISOR, "try_lock", return_value=None), \
-                patch.object(SUPERVISOR, "acquire", return_value=None):
-            self.assertEqual(self.observe(supervisor, c, 2, ci=bad), 1)
-        # back to passing: the page shows failing, so this must publish
-        self.assertEqual(self.observe(supervisor, c, 3, ci=ok), 1)
-        self.assertEqual(self.observe(supervisor, c, 4, ci=ok), 0)
-
-    def hold_page(self, supervisor, page):
-        """Another process holding the page lock, as the drain does, until
-        a line on its stdin."""
-        child = python("import sys\nfrom review_lock import try_lock\n"
-                       "lock = try_lock(sys.argv[1], sys.argv[2])\nprint('held', flush=True)\n"
-                       "sys.stdin.readline()\nlock.close()\nprint('released', flush=True)\n"
-                       "sys.stdin.readline()", supervisor.store.locks, page,
-                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.addCleanup(child.stdout.close)
-        self.addCleanup(child.stdin.close)
-        self.addCleanup(stop, child)
-        self.assertEqual(child.stdout.readline().strip(), "held")
-        return child
-
-    def waiting(self, release=None):
-        """Counts metrics and waits; a child given is released as the wait starts."""
-        counts, waits, real = [], [], SUPERVISOR.acquire
-        def acquire(path, key, deadline):
-            waits.append(key)
-            if release:
-                release.stdin.write("\n")
-                release.stdin.flush()
-                self.assertEqual(release.stdout.readline().strip(), "released")
-            return real(path, key, deadline)
-        from contextlib import ExitStack
-        stack = ExitStack()
-        stack.enter_context(patch.object(SUPERVISOR, "acquire", acquire))
-        stack.enter_context(patch.object(SUPERVISOR.review_metrics, "count",
-                                         lambda scope, name, n=1: counts.append(name)))
-        return counts, waits, stack
-
-    def test_a_page_released_within_the_wait_merges_without_a_journal(self):
-        supervisor = self.quiet_supervisor()
-        page = "page:stub/end/a.html"
-        c = dict(candidate(), pr=PR, destinations=[page])
-        self.observe(supervisor, c, 1)
-        child = self.hold_page(supervisor, page)
-        counts, waits, stack = self.waiting(release=child)
-        with patch.object(SUPERVISOR, "PAGE_WAIT", 30), stack:
-            self.assertEqual(self.observe(supervisor, c, 2), 0)
-        self.assertEqual(waits, [page])
-        self.assertEqual(supervisor.store.merge_membership(page, {})[PR]["ticket"], 2)
-        self.assertEqual([n for n in counts if n.startswith("projection discovery")],
-                         ["projection discovery label merged"])
-        self.assertIn("projection merged after wait", counts)
-
-    def test_a_page_held_past_the_wait_journals_and_is_not_waited_for_again(self):
-        supervisor = self.quiet_supervisor()
-        page, other = "page:stub/end/a.html", "page:stub/end/b.html"
-        c = dict(candidate(), pr=PR, destinations=[page, other])
-        self.observe(supervisor, c, 1)
-        self.hold_page(supervisor, page)
-        self.hold_page(supervisor, other)
-        ops = lambda: len(list((supervisor.store.root / "operations").glob("*.json")))
-        counts, waits, stack = self.waiting()
-        with patch.object(SUPERVISOR, "PAGE_WAIT", 0.3), stack:
-            supervisor.run_id = str(self.root / "run2")
-            supervisor._project(dict(c, observation=2), "discovery")
-            # one deadline for the projection's pages: the second is not waited for
-            self.assertEqual(waits, [page])
-            self.assertEqual(ops(), 2)
-            # the first page cooling down, only the second is waited for
-            supervisor.run_id = str(self.root / "run3")
-            supervisor._project(dict(c, observation=3), "discovery")
-            self.assertEqual(waits, [page, other])
-            supervisor.run_id = str(self.root / "run4")
-            supervisor._project(dict(c, observation=4), "discovery")
-            self.assertEqual(waits, [page, other])
-        self.assertEqual(ops(), 4)
-        self.assertEqual([n for n in counts if n.startswith("projection discovery")],
-                         ["projection discovery label journalled busy"] * 6)
-        self.assertEqual(counts.count("projection wait timed out"), 2)
-
-    def test_waiting_for_pages_is_bounded_by_its_budget_and_cooldown(self):
-        supervisor = self.quiet_supervisor()
-        pages = ["page:stub/end/%s.html" % n for n in "abc"]
-        c = dict(candidate(), pr=PR, destinations=pages)
-        self.observe(supervisor, c, 1)
-        clock, waits = [time.monotonic() + 60], []
-        def acquire(path, key, deadline):
-            # always busy: each wait runs to its limit on a fake clock
-            waits.append((key, round(deadline - clock[0], 3)))
-            clock[0] = deadline
-        fake = Mock(monotonic=lambda: clock[0], time=time.time)
-        def project(n, advance=0):
-            clock[0] += advance
-            supervisor.run_id = str(self.root / ("run%d" % n))
-            supervisor._project(dict(c, observation=n), "discovery")
-        with patch.object(SUPERVISOR, "time", fake), \
-                patch.object(SUPERVISOR, "try_lock", return_value=None), \
-                patch.object(SUPERVISOR, "acquire", acquire), \
-                patch.object(SUPERVISOR, "PAGE_WAIT", 0.3), \
-                patch.object(SUPERVISOR, "PAGE_WAIT_BURST", 0.5):
-            with patch.object(SUPERVISOR, "PAGE_WAIT_SHARE", 0):
-                project(2)      # a to its deadline, then b and c have none left
-                project(3)      # a cooling down; b only to what the burst has left
-                project(4)      # nothing left
-            self.assertEqual(waits, [(pages[0], 0.3), (pages[1], 0.2)])
-            with patch.object(SUPERVISOR, "PAGE_WAIT_SHARE", 0.25):
-                start = clock[0]
-                project(5, advance=0.4)     # refilled by 0.1 s
-                self.assertEqual(waits[2], (pages[1], 0.1))
-                # a quarter of the time since, at most
-                self.assertLessEqual(sum(w for _, w in waits[2:]), 0.25 * (clock[0] - start) + 1e-6)
-                before = len(waits)
-                project(6, advance=61)      # a's cooldown over, burst refilled
-                self.assertEqual(waits[before], (pages[0], 0.3))
-
-    def test_a_busy_page_not_waited_for_counts_one_reason(self):
-        supervisor = self.quiet_supervisor()
-        page = "page:stub/end/a.html"
-        clock, counts = [1000.0], []
-        def acquire(path, key, deadline):
-            clock[0] = deadline
-        fake = Mock(monotonic=lambda: clock[0], time=time.time)
-        def reasons(deadline, cold=0, budget=None):
-            del counts[:]
-            supervisor._page_cold = {page: cold}
-            if budget is not None:
-                supervisor._page_wait = [budget, clock[0]]
-            self.assertEqual(supervisor.examine(page, PR, {}, deadline), "busy")
-            return [n for n in counts if n.startswith("projection not waited")]
-        with patch.object(SUPERVISOR, "time", fake), \
-                patch.object(SUPERVISOR, "try_lock", return_value=None), \
-                patch.object(SUPERVISOR, "acquire", acquire), \
-                patch.object(SUPERVISOR.review_metrics, "count",
-                             lambda scope, name, n=1: counts.append(name)):
-            now = clock[0]
-            # precedence: no deadline, deadline spent, cooldown, budget empty
-            self.assertEqual(reasons(None, cold=now + 60, budget=0), ["projection not waited: no deadline"])
-            self.assertEqual(reasons(now, cold=now + 60, budget=0), ["projection not waited: deadline spent"])
-            self.assertEqual(reasons(now + 1, cold=now + 60, budget=0), ["projection not waited: cooldown"])
-            self.assertEqual(reasons(now + 1, budget=0), ["projection not waited: budget empty"])
-            # a wait attempted counts its own outcome, no reason
-            self.assertEqual(reasons(now + 1, budget=5), [])
-            self.assertIn("projection wait timed out", counts)
-            # no wait attempted starts no cooldown
-            supervisor._page_cold = {}
-            supervisor.examine(page, PR, {}, None)
-            self.assertNotIn(page, supervisor._page_cold)
-
-    def test_a_lock_error_while_waiting_journals(self):
-        supervisor = self.quiet_supervisor()
-        page = "page:stub/end/a.html"
-        c = dict(candidate(), pr=PR, destinations=[page])
-        self.observe(supervisor, c, 1)
-        with patch.object(SUPERVISOR, "try_lock", return_value=None), \
-                patch.object(SUPERVISOR, "acquire", side_effect=OSError("lock file")):
-            self.assertEqual(self.observe(supervisor, c, 2), 1)
-
-    def test_a_new_destination_publishes_even_when_nothing_else_changed(self):
-        supervisor = self.quiet_supervisor()
-        page = "page:stub/end/a.html"
-        c = dict(candidate(), pr=PR, destinations=[page])
-        self.observe(supervisor, c, 1)
-        self.assertEqual(self.observe(supervisor, c, 2), 0)
-        supervisor.config["configuration"]["endpoints"]["stub"]["url"] = "http://b"
-        self.assertEqual(self.observe(supervisor, c, 3), 1)
-
-    def test_a_delayed_projection_cannot_make_a_stale_view_match(self):
-        # Codex's sequence: publish passing; journal failing and leave it
-        # queued; observe passing (matches, merged); drain the failing
-        # projection; observe failing again. The page must end up failing.
-        supervisor = self.quiet_supervisor()
-        page = "page:stub/end/a.html"
-        ok, bad = {"state": "success", "at": "2026-10-04T01:00"}, {"state": "failure", "at": "2026-10-04T02:00"}
-        c = dict(candidate(), pr=PR, destinations=[page])
-        self.observe(supervisor, c, 1, ci=ok)
-        supervisor.run_id = str(self.root / "late")
-        supervisor._project(dict(c, observation=2, ci=bad), "discovery")   # queued
-        supervisor.run_id = str(self.root / "run3")
-        supervisor._project(dict(c, observation=3, ci=ok), "discovery")    # matches
-        supervisor.store.drain(StubAdapter(supervisor.store.root))                      # delayed one lands
-        self.observe(supervisor, c, 4, ci=bad)
-        rows = supervisor.store.merge_membership(page, {})
-        self.assertEqual(rows[PR]["ci"]["state"], "failure")
-        self.assertEqual(rows[PR]["published"]["view"][1], "failure")
-
-    def test_a_view_from_an_older_upload_or_no_destination_never_matches_live(self):
-        supervisor = self.quiet_supervisor()
-        supervisor.config["stub"] = False
-        page = "page:stub/end/a.html"
-        ci = {"state": "success", "at": "2026-10-04T01:00"}
-        supervisor.store.merge_membership(page, {PR: {"ticket": 1, "removed": False, "ci": ci,
-                                                      "progress": "discovery"}})
-        epoch = supervisor.store.root / "pages" / digest(page) / "epoch.json"
-        def record(**published):
-            rows = supervisor.store.merge_membership(page, {})
-            rows[PR]["published"] = dict(view=supervisor.view(rows[PR], PR), **published)
-            with try_lock(supervisor.store.locks, page) as lock:
-                supervisor.store.write_membership(lock, page, rows)
-        c = dict(candidate(), pr=PR, destinations=[page], ci=ci)
-        examine = lambda n: supervisor.examine(page, PR, {"ticket": n, "removed": False, "ci": ci,
-                                                          "progress": "discovery"}) == "unchanged"
-        atomic(epoch, 3)
-        record(destination=supervisor.destination(page), epoch=3)
-        self.assertTrue(examine(2))
-        # another upload since that recorded nothing (a comment repair, or
-        # one that died before recording): stale
-        atomic(epoch, 4)
-        self.assertFalse(examine(3))
-        # a stub-recorded view has no destination: never enough for a live run
-        record(destination=None, epoch=4)
-        self.assertFalse(examine(4))
-
-    def counting_stub(self, supervisor):
-        """The stub, counting each page's upload attempts as delivery does."""
-        adapter = StubAdapter(supervisor.store.root)
-        adapter.destination_of = lambda e: supervisor.destination(e["target"])
-        deliver = adapter.deliver
-        def counted(entry, deadline):
-            path = supervisor.store.root / "pages" / digest(entry["target"]) / "epoch.json"
-            atomic(path, read(path, 0) + 1)
-            if entry.get("fail"):
-                raise OSError("upload failed")
-            return dict(deliver(entry, deadline), epoch=read(path))
-        adapter.deliver = counted
-        return adapter
-
-    def test_an_annotation_upload_restamps_its_pages_rows(self):
-        supervisor = self.quiet_supervisor()
-        supervisor.config["stub"] = False
-        page = "page:stub/end/a.html"
-        epoch = supervisor.store.root / "pages" / digest(page) / "epoch.json"
-        adapter = self.counting_stub(supervisor)
-        c = dict(candidate(), pr=PR, destinations=[page], ci={"state": "success", "at": "2026-10-04T01:00"})
-        def observe(n):
-            supervisor.run_id = str(self.root / ("run%d" % n))
-            before = len(list((supervisor.store.root / "operations").glob("*.json")))
-            supervisor._project(dict(c, observation=n), "discovery")
-            supervisor.store.drain(adapter)
-            return len(list((supervisor.store.root / "operations").glob("*.json"))) - before
-        def annotate(ident, **extra):
-            entry = dict(id=digest(ident), pr=PR, generation=1, kind="annotation", target=page,
-                         state="owed", failures=0, next_attempt=0, created=time.time(), **extra)
-            atomic(supervisor.store.root / "outbox" / (entry["id"] + ".json"), entry)
-            supervisor.store.drain(adapter)
-            return entry
-        stamp = lambda: supervisor.store.merge_membership(page, {})[PR]["published"]
-        self.assertEqual(observe(1), 1)
-        self.assertEqual(observe(2), 0)
-        # a comment's annotation uploads the page again and records what it showed
-        entry = annotate("annotation 1")
-        self.assertEqual(supervisor.store.receipt_of(entry["id"])["state"], "published")
-        self.assertEqual(stamp()["epoch"], read(epoch))
-        self.assertEqual(stamp()["destination"], supervisor.destination(page))
-        self.assertEqual(observe(3), 0)
-        # one that fails after counting its attempt leaves the rows stale
-        before = stamp()
-        annotate("annotation 2", fail=True)
-        self.assertIsNone(supervisor.store.receipt_of(digest("annotation 2")))
-        self.assertEqual(stamp(), before)
-        self.assertEqual(read(epoch), before["epoch"] + 1)
-        self.assertEqual(observe(4), 1)
-
-    def test_a_partly_suppressed_discovery_resumes_and_feeds_acceptance(self):
-        supervisor = SUPERVISOR.Supervisor.__new__(SUPERVISOR.Supervisor)
-        supervisor.store = Store(self.root / "data")
-        supervisor.run_id = str(self.root / "run")
-        supervisor.config = {"stub": True, "mode": "followup", "phases": {}, "configuration": {},
-                             "observation": 0}
-        a, b = "page:stub/end/a.html", "page:stub/end/b.html"
-        ci = {"state": "success", "at": "2026-10-04T01:00"}
-        supervisor.store.merge_membership(a, {PR: {"ticket": 1, "removed": False, "ci": ci,
-                                                   "progress": "discovery"}})
-        rows = supervisor.store.merge_membership(a, {})
-        rows[PR]["published"] = {"view": supervisor.view(rows[PR], PR), "destination": supervisor.destination(a)}
-        with try_lock(supervisor.store.locks, a) as lock:
-            supervisor.store.write_membership(lock, a, rows)
-        c = dict(candidate(), pr=PR, destinations=[a, b], ci=ci, observation=2)
-        supervisor._project(c, "discovery")     # a unchanged, b new
-        [op] = (supervisor.store.root / "operations").glob("*.json")
-        self.assertEqual([i["target"] for i in read(op)["intents"] if i["kind"] == "projection"], [b])
-        # a resumed controller replays discovery: no identity error, no change
-        supervisor._project(c, "discovery")
-        self.assertEqual(len(list((supervisor.store.root / "operations").glob("*.json"))), 1)
-        # acceptance waits on discovery's projection of b only
-        deps = {x["target"]: x["dependencies"] for x in supervisor.intents(c, 1) if x["kind"] == "projection"}
-        self.assertEqual(deps[a], [])
-        self.assertEqual(len(deps[b]), 1)
-
-    def sweep(self, supervisor, c, n, outcome, generation=None, drain=True):
-        """One run's discovery and outcome of a PR; how many journals it made."""
-        supervisor.run_id = str(self.root / ("run%d" % n))
-        ops = lambda: len(list((supervisor.store.root / "operations").glob("*.json")))
-        before = ops()
-        supervisor._project(dict(c, observation=n), "discovery")
-        supervisor._project(dict(c, observation=n), outcome, generation)
-        made = ops() - before
-        if drain:
-            adapter = StubAdapter(supervisor.store.root)
-            adapter.destination_of = lambda e: supervisor.destination(e["target"])
-            supervisor.store.drain(adapter)
-        return made
-
-    def test_an_interval_deferral_journals_only_when_the_page_changes(self):
-        supervisor = self.quiet_supervisor()
-        page = "page:stub/end/a.html"
-        c = dict(candidate(), pr=PR, destinations=[page], ci={"state": "success", "at": "2026-10-04T01:00"})
-        # a new row; its deferral joins the publish already waiting
-        self.assertEqual(self.sweep(supervisor, c, 1, "deferred"), 1)
-        row = supervisor.store.merge_membership(page, {})[PR]
-        # the page shows the outcome, not the discovery that preceded it
-        self.assertEqual(row["progress"], "deferred")
-        self.assertEqual(row["published"]["view"][3], "deferred")
-        import review_metrics
-        review_metrics._counts.clear()
-        self.assertEqual(self.sweep(supervisor, c, 2, "deferred"), 0)
-        self.assertEqual(review_metrics._counts["local/projection deferred label merged"][0], 1)
-        self.assertNotIn("local/intents journalled deferred", review_metrics._counts)
-        self.assertEqual(self.sweep(supervisor, c, 3, "deferred"), 0)
-        self.assertEqual(supervisor.store.merge_membership(page, {})[PR]["ticket"], 3)
-        # an upload since, even one that failed, makes the record stale
-        epoch = supervisor.store.root / "pages" / digest(page) / "epoch.json"
-        atomic(epoch, read(epoch, 0) + 1)
-        supervisor.config["stub"] = False
-        self.assertEqual(self.sweep(supervisor, c, 4, "deferred", drain=False), 1)
-
-    def test_a_backlog_of_undelivered_pages_does_not_grow_with_each_observation(self):
-        supervisor = self.quiet_supervisor()
-        page = "page:stub/end/2026_12_29/AIReview/devcall_pr_reviews.html"
-        supervisor.config["configuration"].update(repos={"large": "x" * 40000}, github_writes=False)
-        prs = ["pr:owner/repo#%d" % n for n in range(1, 21)]
-        outbox = lambda: [read(p) for p in sorted((supervisor.store.root / "outbox").glob("*.json"))]
-        def observe(n, outcome):
-            for pr in prs:
-                supervisor._project(dict(candidate(), pr=pr, destinations=[page], observation=n), outcome)
-        observe(1, "discovery")
-        observe(1, "deferred")
-        self.assertEqual(sorted(x["kind"] for x in outbox()), ["projection", "publish"])
-        # what is queued names where it goes, not everything the run was given
-        self.assertEqual([x["configuration"] for x in outbox()],
-                         [{"endpoints": {"stub": {"publish": "A", "url": "http://a"}}, "github_writes": False}] * 2)
-        adapter = StubAdapter(supervisor.store.root)
-        adapter.destination_of = lambda e: supervisor.destination(e["target"])
-        supervisor.store.drain(adapter)
-        self.assertEqual(outbox(), [])
-        # the one upload shows every PR's last outcome
-        rows = supervisor.store.merge_membership(page, {})
-        self.assertEqual({pr: rows[pr]["published"]["view"][3] for pr in rows}, dict.fromkeys(prs, "deferred"))
-        # that publish is done: the next change needs its own
-        supervisor.run_id = str(self.root / "run1")
-        observe(2, "reused")
-        [publish] = [x for x in outbox() if x["kind"] == "publish"]
-        # one already started may have rendered the page before a later change
-        atomic(supervisor.store.root / "outbox" / (publish["id"] + ".json"), dict(publish, state="sending"))
-        supervisor._project(dict(candidate(), pr=prs[0], destinations=[page], observation=3,
-                                 ci={"state": "failure", "at": "2026-10-04T01:00"}), "deferred")
-        self.assertEqual(sum(x["kind"] == "publish" for x in outbox()), 2)
-
     def test_queued_settings_without_an_endpoint_never_use_the_drainers(self):
         from review_delivery import Delivery, delivery_settings
         drainer = Delivery(Store(self.root / "data"), None, {"endpoints": {"end": {"publish": "A", "url": "http://a"}}})
         entry = dict(id="x", pr=PR, generation="op", kind="publish", target="page:end/a.html",
                      configuration=delivery_settings({"repos": {}}))
         with self.assertRaises(OSError):
-            drainer.destination_of(entry)
+            drainer.deliver(entry, time.monotonic() + 5)
+
+    def quiet_supervisor(self):
+        supervisor = SUPERVISOR.Supervisor.__new__(SUPERVISOR.Supervisor)
+        supervisor.store = Store(self.root / "data")
+        supervisor.run_id = str(self.root / "run0")
+        supervisor.owned, supervisor.observed = {}, []
+        supervisor.config = {"stub": True, "mode": "followup", "phases": {}, "observation": 0,
+                             "configuration": {"endpoints": {"end": {"publish": "A", "url": "http://a"}}}}
+        return supervisor
+
+    def sweep(self, supervisor, c, n, outcome, generation=None):
+        """One run's discovery and outcome of a PR, then a drain; what was uploaded."""
+        supervisor.run_id = str(self.root / ("run%d" % n))
+        supervisor.project(dict(c, observation=n), "discovery")
+        supervisor.project(dict(c, observation=n), outcome, generation)
+        supervisor.record()
+        pages = [p["page"] for p in supervisor.store.pages.owed()]
+        supervisor.store.drain(StubAdapter(supervisor.store.root))
+        return pages
+
+    def test_only_what_changes_a_page_uploads_it(self):
+        supervisor = self.quiet_supervisor()
+        page, other = "page:end/a.html", "page:end/b.html"
+        c = dict(candidate(), pr=PR, destinations=[page], ci={"state": "success", "at": "2026-10-04T01:00"})
+        self.assertEqual(self.sweep(supervisor, c, 1, "deferred"), [page])
+        # neither rediscovery, nor when CI was looked at, nor the same outcome
+        c["ci"] = {"state": "success", "at": "2026-10-04T09:00"}
+        self.assertEqual(self.sweep(supervisor, c, 2, "deferred"), [])
+        self.assertEqual(supervisor.store.pages.rows(page)[PR]["ticket"], 2)
+        self.assertEqual(self.sweep(supervisor, dict(c, ci={"state": "failure"}), 3, "deferred"), [page])
+        self.assertEqual(self.sweep(supervisor, dict(c, ci={"state": "failure"}, destinations=[page, other]), 4, "deferred"),
+                         [other])
+        # a claim, then its review: each shown once
+        with try_lock(supervisor.store.locks, PR) as lock:
+            claim = complete_claim(supervisor.store, lock)
+            self.assertEqual(self.sweep(supervisor, c, 5, "refresh-5"), [page])
+            supervisor.store.accept(lock, PR, claim, [])
+        self.assertEqual(self.sweep(supervisor, c, 6, "accepted", 1), [page, other])
+        self.assertEqual(self.sweep(supervisor, c, 7, "accepted", 1), [])
 
     def test_a_new_outcome_after_rediscovery_is_shown(self):
-        # Codex's sequence, through finish(): reused, then rediscovered and
-        # deferred without a claim; then deferred by this run's own claim
+        # through finish(): reused, then rediscovered and deferred without a
+        # claim; then deferred by this run's own claim
         supervisor = self.quiet_supervisor()
-        supervisor.owned = {}
-        page = "page:stub/end/a.html"
-        adapter = StubAdapter(supervisor.store.root)
-        adapter.destination_of = lambda e: supervisor.destination(e["target"])
-        shown = lambda: supervisor.store.merge_membership(page, {})[PR]["published"]["view"][3]
+        page = "page:end/a.html"
         def run(n, review, reason=None, claim=False):
             supervisor.run_id = str(self.root / ("run%d" % n))
             c = dict(candidate(), pr=PR, observation=n, destinations=[page])
@@ -1031,61 +609,41 @@ class ReviewSupervisor(unittest.TestCase):
                 supervisor.owned[PR] = lock
                 supervisor.project(c, "refresh-%d" % n)
             supervisor.finish(PR, review, reason)
-            supervisor.store.drain(adapter)
+            supervisor.record()
             if claim:
                 lock.close()
-        run(1, "reused")
-        self.assertEqual(shown(), "reused")
-        run(2, "deferred", "quota paused")
-        self.assertEqual(shown(), "deferred")
-        run(3, "reused")
-        self.assertEqual(shown(), "reused")
-        run(4, "deferred", "aborted", claim=True)
-        self.assertEqual(supervisor.store.claim(PR)["status"], "deferred")
-        self.assertEqual(shown(), "deferred")
+            return supervisor.store.pages.rows(page)[PR]["progress"]
+        self.assertEqual(run(1, "reused"), "reused")
+        self.assertEqual(run(2, "deferred", "quota paused"), "deferred")
+        self.assertEqual(run(3, "reused"), "reused")
+        self.assertEqual(run(4, "deferred", "aborted", claim=True), "deferred")
 
-    def test_an_outcome_on_a_busy_page_or_a_new_destination_journals(self):
+    def test_notes_wait_out_a_short_pause_and_a_long_one_does_not_hold_the_run(self):
+        from review_routing import DEFAULT
         supervisor = self.quiet_supervisor()
-        page, other = "page:stub/end/a.html", "page:stub/end/b.html"
-        c = dict(candidate(), pr=PR, destinations=[page])
-        self.sweep(supervisor, c, 1, "deferred")
-        with patch.object(SUPERVISOR, "try_lock", return_value=None), \
-                patch.object(SUPERVISOR, "acquire", return_value=None):
-            self.assertEqual(self.sweep(supervisor, c, 2, "deferred"), 2)
-        self.assertEqual(self.sweep(supervisor, c, 3, "deferred"), 0)
-        journals = lambda: set((supervisor.store.root / "operations").glob("*.json"))
-        before = journals()
-        self.assertEqual(self.sweep(supervisor, dict(c, destinations=[page, other]), 4, "deferred", drain=False), 1)
-        # only the new page is journalled
-        self.assertEqual({i["target"] for op in journals() - before for i in read(op)["intents"]}, {other})
+        atomic(self.root / "site/etc/routing.json", dict(DEFAULT, repositories=["owner/repo"]))
+        supervisor.config["configuration"]["routing_root"] = str(self.root / "site")
+        c = dict(candidate(), pr=PR, destinations=["page:end/a.html"])
+        supervisor.project(c, "discovery")
+        with patch.object(SUPERVISOR, "try_lock", return_value=None):
+            supervisor.record()
+            self.assertEqual(len(supervisor.observed), 1)
+        supervisor.record()
+        self.assertEqual((supervisor.observed, list(supervisor.store.pages.rows("page:end/a.html"))), ([], [PR]))
+        supervisor.project(c, "deferred")
+        with patch.object(SUPERVISOR, "acquire", return_value=None):
+            supervisor.record(final=True)
+        self.assertEqual(supervisor.observed, [])
 
-    def test_claim_allocation_and_acceptance_publish_once_each(self):
-        from review_fixtures import complete_claim
+    def test_a_review_queues_its_report_and_nothing_for_the_pages_listing_it(self):
         supervisor = self.quiet_supervisor()
-        page = "page:stub/end/a.html"
-        c = dict(candidate(), pr=PR, destinations=[page])
-        self.sweep(supervisor, c, 1, "deferred")
-        ops = lambda: len(list((supervisor.store.root / "operations").glob("*.json")))
-        adapter = StubAdapter(supervisor.store.root)
-        adapter.destination_of = lambda e: supervisor.destination(e["target"])
-        supervisor.run_id = str(self.root / "run2")
-        supervisor._project(dict(c, observation=2), "discovery")
-        self.assertEqual(ops(), 1)
-        # a claim for a new review changes what the page shows
-        with try_lock(supervisor.store.locks, PR) as lock:
-            claim = complete_claim(supervisor.store, lock)
-            supervisor._project(dict(c, observation=2), "refresh-2")
-            self.assertEqual(ops(), 2)
-            supervisor.store.drain(adapter)
-            self.assertEqual(supervisor.store.merge_membership(page, {})[PR]["published"]["view"][3], "active")
-            supervisor.store.accept(lock, PR, claim, [])
-        generation = claim["generation"]
-        # its acceptance shows the review: published once
-        self.assertEqual(self.sweep(supervisor, c, 3, "accepted", generation), 1)
-        self.assertEqual(supervisor.store.merge_membership(page, {})[PR]["published"]["view"][3], "accepted")
-        # then accepted again, and deferred by the re-review interval: no change
-        self.assertEqual(self.sweep(supervisor, c, 4, "accepted", generation), 0)
-        self.assertEqual(self.sweep(supervisor, c, 5, "deferred"), 0)
+        c = dict(candidate(), pr=PR, destinations=["page:end/a.html"], post=True)
+        intents = supervisor.intents(c, 1)
+        self.assertEqual([i["kind"] for i in intents if i.get("retained")], ["publish"])
+        self.assertFalse([i for i in intents if i["kind"] in ("projection", "annotation")
+                          or i["kind"] == "publish" and not i.get("retained")])
+        comment = next(i for i in intents if i["kind"] == "comment")
+        self.assertEqual(comment["dependencies"], [delivery_id(PR, 1, "publish", intents[0]["target"])])
 
     def test_a_controller_that_does_not_deliver_still_recovers(self):
         supervisor = SUPERVISOR.Supervisor.__new__(SUPERVISOR.Supervisor)
@@ -1301,7 +859,7 @@ class ReviewSupervisor(unittest.TestCase):
         complete_claim(self.store, lock)
         supervisor.owned[PR] = lock
         supervisor.states[PR].update(review="reconciling", attempts={}, publish={}, candidate=dict(candidate(), pr=PR))
-        supervisor.intents = Mock(return_value=[dict(kind="publish", target="page:end/a")])
+        supervisor.intents = Mock(return_value=[dict(kind="publish", target="page:end/a", retained=True)])
         with patch.object(self.store, "rebuild", side_effect=OSError("disk full")):
             supervisor.advance(PR)
         self.assertEqual(supervisor.states[PR]["review"], "accepted")

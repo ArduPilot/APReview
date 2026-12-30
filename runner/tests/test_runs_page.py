@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -409,7 +410,7 @@ class Dashboard(unittest.TestCase):
 
     def test_queues_show_the_outbox_by_kind_and_state(self):
         data = os.path.join(self.home, "review", "data")
-        for d in ("outbox", "receipts", "operations"):
+        for d in ("outbox", "receipts", ):
             os.makedirs(os.path.join(data, d), exist_ok=True)
 
         def put(directory, ident, **fields):
@@ -420,7 +421,14 @@ class Dashboard(unittest.TestCase):
         put("outbox", "c1", kind="comment", failures=0, next_attempt=0, dependencies=["p9"])
         put("outbox", "c2", kind="comment", failures=2, next_attempt=time.time() + 600, error="GitHub deadline")
         put("outbox", "b1", kind="board", failures=5, next_attempt=0, error="rate limit exceeded")    # failing
-        put("operations", "op1", pr="pr:o/r#1", intents=[{"id": "never-fanned", "kind": "publish", "target": "page:x"}])
+        sys.path.insert(0, BIN)
+        from review_store import Store
+        with Store(data).pages.write() as db:
+            for page, due, failures, error in (("page:e/a", 0, 0, None), ("page:e/b", time.time() + 99, 1, "disk full"),
+                                               ("page:e/c", 0, 9, "no module")):
+                db.execute("INSERT INTO page(page, changed, settings, since, due, failures, error) VALUES(?, 1, '{}', ?, ?, ?, ?)",
+                           (page, time.time() - 7200, due, failures, error))
+            db.execute("INSERT INTO page(page, changed, published, settings) VALUES('page:e/up', 3, 3, '{}')")
         sec = self.queue_section(self.build())
         row = lambda name: re.search(r"<tr[^>]*><td>%s</td>(.*?)</tr>" % re.escape(name), sec).group(1)
         nums = lambda name: re.findall(r'data-sort="(-?\d+)"', row(name))[:5]
@@ -428,11 +436,12 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(nums("outbox: comment"), ["2", "0", "1", "1", "0"])
         self.assertIn("rate limit exceeded", row("outbox: board"))
         self.assertIn('class="bad"', sec.split("outbox: board")[0].rsplit("<tr", 1)[1])
-        self.assertEqual(nums("page operations not yet in the outbox")[0], "1")
+        self.assertEqual(nums("pages to upload"), ["3", "1", "-1", "1", "1"])
+        self.assertIn("disk full", row("pages to upload"))
 
     def test_a_backlog_too_large_to_read_still_builds_and_says_so(self):
         data = os.path.join(self.home, "review", "data")
-        for d in ("outbox", "operations"):
+        for d in ("outbox",):
             os.makedirs(os.path.join(data, d))
             for n in range(5):
                 with open(os.path.join(data, d, "e%d.json" % n), "w") as f:
@@ -443,14 +452,12 @@ class Dashboard(unittest.TestCase):
         total = sec.split("<td>outbox (all)</td>", 1)[1].split("</tr>", 1)[0]
         self.assertIn('data-sort="5"', total)               # every file counted, read or not
         self.assertIn("4 not read in time", total)
-        self.assertIn("5 not examined", sec)
         self.assertIn('class="bad"', sec.split("<td>outbox (all)</td>")[0].rsplit("<tr", 1)[1])
         self.assertIn("4 outbox entries were not read in time", page)
 
     def test_slow_receipt_lookups_do_not_hold_the_page(self):
         data = os.path.join(self.home, "review", "data")
-        for d, entry in (("outbox", dict(id="e", kind="comment", dependencies=["d%d" % n for n in range(50)])),
-                         ("operations", dict(intents=[dict(id="x")]))):
+        for d, entry in (("outbox", dict(id="e", kind="comment", dependencies=["d%d" % n for n in range(50)])),):
             os.makedirs(os.path.join(data, d))
             with open(os.path.join(data, d, "e.json"), "w") as f:
                 json.dump(dict(entry, created=time.time()), f)
@@ -464,12 +471,10 @@ class Dashboard(unittest.TestCase):
         with open(out) as f:
             sec = self.queue_section(f.read())
         self.assertIn("1 of unknown readiness", sec)
-        self.assertIn("1 not examined", sec)
 
     def test_a_receipt_that_cannot_be_looked_up_is_not_called_missing(self):
         data = os.path.join(self.home, "review", "data")
-        for d, entry in (("outbox", dict(id="e", kind="comment", dependencies=["d"])),
-                         ("operations", dict(intents=[dict(id="x")]))):
+        for d, entry in (("outbox", dict(id="e", kind="comment", dependencies=["d"])),):
             os.makedirs(os.path.join(data, d))
             with open(os.path.join(data, d, "e.json"), "w") as f:
                 json.dump(dict(entry, created=time.time()), f)
@@ -477,8 +482,6 @@ class Dashboard(unittest.TestCase):
             f.write("not a database, so every lookup fails " * 40)
         sec = self.queue_section(self.build())
         self.assertIn("1 of unknown readiness", sec)
-        self.assertIn("1 not examined", sec)
-        self.assertNotIn("fanned out by the next drain", sec)
 
     def test_the_outbox_is_read_once_and_without_its_large_fields(self):
         data = os.path.join(self.home, "review", "data")

@@ -12,7 +12,7 @@ result cites; that needs no idle moment. Anything at the
 top of the store that the store does not own is litter from passes told to work "under REVIEW_DATA"; it goes once it
 is quiet, unless a live process is using it.
 
-Receipts, operations, membership and generations are never touched here.
+Receipts, state.db and generations are never touched here.
 
 Reports by default; --apply deletes. Statistics go to gc/last.json."""
 
@@ -37,12 +37,15 @@ from review_store import atomic, digest  # noqa: E402
 
 # what the store and its runtime own at its top level
 OWNED = {
-    "runs", "receipts", "outbox", "operations", "membership", "results", "pages", "landing",
+    "runs", "receipts", "outbox", "results", "pages", "landing",
     "owners", "metrics", "gc", "references", "mirror", "locks", "observation.json",
     "drain-recovery.json", "recovery.json", "runs.html", "tmp", "scratch",
     "held", "handoff", "legacy-facts.json", "quota.json", "stub-deliveries",
     "drain.lock", "drain-last.json", "http-cache", "receipts.db", "receipts.db-wal", "receipts.db-shm",
-    "recovered.json", "followup-coverage.json", "page-queue.db", "page-queue.db-journal",
+    "recovered.json", "followup-coverage.json",
+    "state.db", "state.db-wal", "state.db-shm", "state.db.daily", "state.db.new", "state.db.import",
+    # what state.db replaced: deleted by hand, or not yet imported
+    "retired", "operations", "membership",
     # review-shadow.py prunes its own
     "shadow",
     "checkouts",
