@@ -61,6 +61,11 @@ class Checkouts(unittest.TestCase):
         self.git(directory, "commit", "-qm", name)
         return self.git(directory, "rev-parse", "HEAD")
 
+    def commit_in(self, clone, name, text):
+        self.git(clone, "config", "user.email", "test@example.test")
+        self.git(clone, "config", "user.name", "Test")
+        return self.commit(clone, name, text)
+
     def attempt(self, **records):
         self.count += 1
         path = self.root / "attempts" / str(self.count)
@@ -370,7 +375,7 @@ class Checkouts(unittest.TestCase):
                 (False, live, {}),                                              # still preparing
                 (True, GONE, {}),                                               # died before launching
                 (False, live, dict(launch=launched)),                           # no guardian yet
-                (False, GONE, dict(launch=launched)),                           # launch unresolved
+                (False, GONE, dict(launch=launched)),                           # may still be starting
                 (True, GONE, dict(launch=dict(launched, boot="an-earlier-boot"))),
                 (False, GONE, dict(launch=launched, status=dict(live, state="running", cgroup="/nonexistent"))),
                 (False, GONE, dict(launch=launched, status=dict(live, state="terminal", empty=True))),
@@ -384,6 +389,73 @@ class Checkouts(unittest.TestCase):
                 self.assertEqual(idle(slot), expected)
         (slot / "lease.json").write_text("damaged")
         self.assertFalse(idle(slot))
+
+    def test_a_guardian_that_died_before_its_first_status_frees_the_slot(self):
+        slot, lock = take(self.store, REPO, self.old, self.attempt(), time.monotonic() + 5)
+        lock.close()
+        attempt = self.attempt(launch=dict(boot=boot_id(), backend="systemd", unit="review-attempt-x.service"))
+        old = time.time() - 2 * review_checkout.LAUNCH_SECONDS
+        os.utime(attempt / "launch.json", (old, old))
+        for holder, code, state, expected in ((GONE, 0, "inactive", True), (GONE, 0, "failed", True),
+                                              (GONE, 0, "active", False), (GONE, 0, "deactivating", False),
+                                              (GONE, 1, "", False), (identity(), 0, "inactive", False)):
+            with self.subTest(state=state, code=code, holder=holder):
+                atomic(slot / "lease.json", {"attempt": str(attempt), "holder": holder})
+                done = subprocess.CompletedProcess([], code, state + "\n", "")
+                with patch("review_checkout.subprocess.run", return_value=done):
+                    self.assertEqual(idle(slot), expected)
+        with patch("review_checkout.subprocess.run", side_effect=subprocess.TimeoutExpired("systemctl", 10)):
+            self.assertFalse(idle(slot))
+
+    def test_gc_in_the_reference_clone_leaves_a_borrowed_commit(self):
+        fork = self.root / "fork"
+        self.git(self.root, "clone", "-q", str(self.reference), str(fork))
+        only = self.commit_in(fork, "same", "never changes, but in a fork")
+        self.git(self.reference, "fetch", "-q", "--no-tags", str(fork), only)
+        job = self.borrow(only)
+        (self.reference / ".git/FETCH_HEAD").unlink()
+        self.git(self.reference, "gc", "-q", "--prune=now")
+        self.assertEqual(self.git(job["worktree"], "show", "HEAD:same"), "never changes, but in a fork")
+        self.git(job["worktree"], "fsck", "--connectivity-only")
+        finish(job)
+        # the next pass's commit takes its place
+        self.borrow(self.old)
+        self.git(self.reference, "gc", "-q", "--prune=now")
+        self.assertEqual(subprocess.run(["git", "-C", str(self.reference), "cat-file", "-e", only],
+                                        capture_output=True).returncode, 1)
+
+    def test_line_endings_are_what_git_would_write(self):
+        def fresh(head):
+            where = self.root / ("fresh-" + head)
+            self.git(self.root, "clone", "-q", "-n", str(self.reference), str(where))
+            self.git(where, "checkout", "-q", head)
+            return (where / "lines").read_bytes()
+        plain = self.commit(self.reference, "lines", "a\nb\n")
+        crlf = self.commit(self.reference, ".gitattributes", "lines text eol=crlf\n")
+        lf = self.commit(self.reference, ".gitattributes", "lines text eol=lf\n")
+        self.git(self.reference, "rm", "-q", ".gitattributes")
+        self.git(self.reference, "commit", "-qm", "none")
+        none = self.git(self.reference, "rev-parse", "HEAD")
+        expected = {head: fresh(head) for head in (plain, crlf, lf, none)}
+        self.assertEqual(len(set(expected.values())), 2)
+        for head in (plain, crlf, lf, crlf, none, crlf, plain):
+            job = self.borrow(head)
+            self.assertEqual((Path(job["worktree"]) / "lines").read_bytes(), expected[head])
+            finish(job)
+        # a file a pass converts and adds, which git then calls clean
+        for head, wrong in ((lf, b"a\r\nb\r\n"), (crlf, b"a\nb\n")):
+            job = self.borrow(head)
+            path = Path(job["worktree"]) / "lines"
+            right = path.read_bytes()
+            path.write_bytes(wrong)
+            self.git(job["worktree"], "add", "lines")
+            self.assertEqual(self.git(job["worktree"], "status", "--porcelain"), "")
+            finish(job)
+            again = self.borrow(head)
+            self.assertEqual(path.read_bytes(), right)
+            finish(again)
+            self.assertTrue(self.borrow(head)["checkout"]["reused"])
+            finish(again)
 
     def test_a_late_release_does_not_free_another_passs_slot(self):
         first, second = self.attempt(), self.attempt()

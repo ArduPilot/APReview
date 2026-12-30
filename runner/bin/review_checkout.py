@@ -29,6 +29,8 @@ from review_store import atomic, mkdir, read, unlink
 
 # all that is kept of a git directory between passes
 KEPT = {"index", "modules"}
+# longer than a launch whose controller died can still take to start its unit
+LAUNCH_SECONDS = 120
 CONFIG = """[core]
 \trepositoryformatversion = 0
 \tfilemode = true
@@ -73,6 +75,16 @@ class Flock:
         self.close()
 
 
+def unit_gone(unit):
+    """Whether systemd says a unit has stopped, and so everything in it."""
+    try:
+        done = subprocess.run(["systemctl", "--user", "show", "--property=ActiveState", "--value", "--", unit],
+                              capture_output=True, text=True, timeout=10)
+    except subprocess.SubprocessError:
+        return False
+    return done.returncode == 0 and done.stdout.strip() in ("inactive", "failed")
+
+
 def idle(slot):
     """Whether the last pass to borrow this slot is proved gone. Never stops
     anything: a lease it cannot prove finished keeps the slot."""
@@ -94,7 +106,13 @@ def idle(slot):
         if (status.get("state") == "terminal" and status.get("empty")) or read(attempt / "empty.json", {}).get("empty"):
             return True
         # a dead guardian: under systemd its payload is exactly its cgroup
-        return launch.get("backend") == "systemd" and bool(status.get("cgroup")) and cgroup_empty(status["cgroup"])
+        if launch.get("backend") != "systemd":
+            return False
+        if status.get("cgroup"):
+            return cgroup_empty(status["cgroup"])
+        # one that died before recording its cgroup
+        return not preparing and time.time() - (attempt / "launch.json").stat().st_mtime > LAUNCH_SECONDS \
+            and unit_gone(launch["unit"])
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
@@ -240,6 +258,24 @@ def rewrite(path, text):
     path.write_text(text)
 
 
+def attributes(here, deadline):
+    """The .gitattributes files in the index."""
+    return git(here, ["ls-files", "-s", "-z", "--", ":(glob)**/.gitattributes"], deadline)
+
+
+def endings_wrong(here, deadline):
+    """Whether a file has line endings git would not have written. Git calls
+    it unchanged, and leaves it, if it is right once converted."""
+    listed = git(here, ["ls-files", "--eol", "-z", "--", ":(attr:text)", ":(attr:text=auto)", ":(attr:eol=lf)",
+                        ":(attr:eol=crlf)"], deadline)
+    for entry in filter(None, listed.split("\0")):
+        index, work, *attr = entry.split("\t", 1)[0].split()
+        index, work = index[2:], work[2:]
+        if work != ("crlf" if index == "lf" and "eol=crlf" in attr else index):
+            return True
+    return False
+
+
 def place(slot, worktree, gitdir, source, url, commit, deadline, fds=()):
     """Put one checkout at a commit, clean, with a git directory of its own
     over source's objects. True if the files there before were reused."""
@@ -273,8 +309,11 @@ def place(slot, worktree, gitdir, source, url, commit, deadline, fds=()):
             # nor any file git was told not to look at
             if any(line[:1] == "S" or line[:1].islower() for line in git(here, ["ls-files", "-v"], deadline).splitlines()):
                 raise OSError("files hidden from git")
+            before = attributes(here, deadline) if reused else None
             git(here, ["reset", "--quiet", "--hard", commit], deadline, pass_fds=fds)
             git(here, ["clean", "-ffdxq"], deadline, pass_fds=fds)
+            if reused and (attributes(here, deadline) != before or endings_wrong(here, deadline)):
+                raise OSError("line endings may differ")
             return reused
         except (OSError, subprocess.CalledProcessError) as error:
             if again or not reused:
@@ -285,6 +324,9 @@ def place(slot, worktree, gitdir, source, url, commit, deadline, fds=()):
 def checkout(slot, reference, head, deadline, fds=()):
     """The slot's top level at head; populate() does the submodules."""
     source = repository(Path(reference))
+    # a PR's commit is on no branch there: without a ref, gc could take it from under the pass
+    git(shared(source), ["update-ref", "refs/apreview-slot/" + hashlib.sha256(os.path.realpath(slot).encode()).hexdigest()[:16],
+                         head], deadline)
     return place(slot, slot / "wt", slot / "git", source, origin(source) or str(reference), head, deadline, fds)
 
 
