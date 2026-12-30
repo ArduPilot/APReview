@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import review_checkout  # noqa: E402
 from review_checkout import checkout, finish, idle, populate, release, take  # noqa: E402
 from review_fixtures import workspace  # noqa: E402
+import review_guardian  # noqa: E402
 from review_guardian import identity  # noqa: E402
 from review_lock import boot_id  # noqa: E402
 from review_store import Store, atomic, read  # noqa: E402
@@ -369,6 +370,10 @@ class Checkouts(unittest.TestCase):
         slot = self.root / "data/checkouts/owner__repo/0"
         slot.mkdir(parents=True)
         launched = {"boot": boot, "backend": "systemd", "unit": "u"}
+        up = dict(launched, unit="still-up")
+        gone = patch("review_guardian.unit_gone", side_effect=lambda unit: unit == "u")
+        gone.start()
+        self.addCleanup(gone.stop)
         plain = {"boot": boot, "backend": "plain"}
         dead = {"boot": boot, "pid": 2 ** 22 + 1, "start": 1}
         for expected, holder, records in (
@@ -377,10 +382,13 @@ class Checkouts(unittest.TestCase):
                 (False, live, dict(launch=launched)),                           # no guardian yet
                 (False, GONE, dict(launch=launched)),                           # may still be starting
                 (True, GONE, dict(launch=dict(launched, boot="an-earlier-boot"))),
+                (False, GONE, dict(launch=dict(launched, boot=""))),
                 (False, GONE, dict(launch=launched, status=dict(live, state="running", cgroup="/nonexistent"))),
                 (False, GONE, dict(launch=launched, status=dict(live, state="terminal", empty=True))),
                 (True, GONE, dict(launch=launched, status=dict(dead, state="terminal", empty=True))),
                 (True, GONE, dict(launch=launched, status=dict(dead, state="running", cgroup="/nonexistent"))),
+                (False, GONE, dict(launch=up, status=dict(dead, state="owned", cgroup="/nonexistent"))),
+                (False, GONE, dict(launch=launched, status=dict(dead, state="running", cgroup=str(self.busy())))),
                 (False, GONE, dict(launch=plain, status=dict(dead, state="running", cgroup="plain:1"))),
                 (True, GONE, dict(launch=plain, status=dict(dead, state="running", cgroup="plain:1"),
                                   empty={"empty": True}))):
@@ -390,11 +398,30 @@ class Checkouts(unittest.TestCase):
         (slot / "lease.json").write_text("damaged")
         self.assertFalse(idle(slot))
 
+    def busy(self):
+        cgroup = self.root / "cgroup"
+        cgroup.mkdir()
+        (cgroup / "cgroup.events").write_text("populated 1\n")
+        return cgroup
+
+    def test_a_slot_whose_pass_starts_while_it_is_looked_at_is_not_free(self):
+        slot, lock = take(self.store, REPO, self.old, self.attempt(), time.monotonic() + 5)
+        lock.close()
+        attempt = self.attempt(launch=dict(boot=boot_id(), backend="systemd", unit="u"))
+        old = time.time() - 2 * review_guardian.LAUNCH_SECONDS
+        os.utime(attempt / "launch.json", (old, old))
+        atomic(slot / "lease.json", {"attempt": str(attempt), "holder": identity()})
+        def starts(unit):
+            atomic(attempt / "status.json", dict(identity(), state="starting", cgroup=None))
+            return True
+        with patch("review_guardian.unit_gone", side_effect=starts):
+            self.assertFalse(idle(slot))
+
     def test_a_guardian_that_died_before_its_first_status_frees_the_slot(self):
         slot, lock = take(self.store, REPO, self.old, self.attempt(), time.monotonic() + 5)
         lock.close()
         attempt = self.attempt(launch=dict(boot=boot_id(), backend="systemd", unit="review-attempt-x.service"))
-        old = time.time() - 2 * review_checkout.LAUNCH_SECONDS
+        old = time.time() - 2 * review_guardian.LAUNCH_SECONDS
         os.utime(attempt / "launch.json", (old, old))
         for holder, code, state, expected in ((GONE, 0, "inactive", True), (GONE, 0, "failed", True),
                                               (GONE, 0, "active", False), (GONE, 0, "deactivating", False),
@@ -402,9 +429,9 @@ class Checkouts(unittest.TestCase):
             with self.subTest(state=state, code=code, holder=holder):
                 atomic(slot / "lease.json", {"attempt": str(attempt), "holder": holder})
                 done = subprocess.CompletedProcess([], code, state + "\n", "")
-                with patch("review_checkout.subprocess.run", return_value=done):
+                with patch("review_guardian.subprocess.run", return_value=done):
                     self.assertEqual(idle(slot), expected)
-        with patch("review_checkout.subprocess.run", side_effect=subprocess.TimeoutExpired("systemctl", 10)):
+        with patch("review_guardian.subprocess.run", side_effect=subprocess.TimeoutExpired("systemctl", 10)):
             self.assertFalse(idle(slot))
 
     def test_gc_in_the_reference_clone_leaves_a_borrowed_commit(self):

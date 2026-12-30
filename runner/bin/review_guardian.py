@@ -110,6 +110,53 @@ def kill_cgroup(path, deadline):
     return cgroup_empty(path)
 
 
+# longer than a launch whose controller died can still take to start its unit
+LAUNCH_SECONDS = 120
+
+
+def unit_gone(unit):
+    """Whether systemd says a unit has stopped, and so everything in it."""
+    # cron gives neither, and without them systemctl cannot ask
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", "unix:path=%s/bus" % env["XDG_RUNTIME_DIR"])
+    try:
+        done = subprocess.run(["systemctl", "--user", "show", "--property=ActiveState", "--value", "--", unit],
+                              capture_output=True, text=True, timeout=10, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and done.stdout.strip() in ("inactive", "failed")
+
+
+def payload_gone(attempt):
+    """Whether everything a launched attempt started is proved gone, even if
+    its guardian died without saying so. Never stops anything."""
+    attempt = Path(attempt)
+    try:
+        launched = read(attempt / "launch.json")
+        if not launched["boot"]:
+            return False
+        if launched["boot"] != boot_id():
+            return True
+        status = read(attempt / "status.json", {})
+        if alive(status):
+            return False
+        if (status.get("state") == "terminal" and status.get("empty")) or read(attempt / "empty.json", {}).get("empty"):
+            return True
+        # a dead guardian: only systemd can say what became of its payload
+        if launched.get("backend") != "systemd":
+            return False
+        if status.get("cgroup"):
+            if not cgroup_empty(status["cgroup"]):
+                return False
+        elif time.time() - (attempt / "launch.json").stat().st_mtime <= LAUNCH_SECONDS:
+            return False            # it may still be starting
+        # the unit too: a payload just forked is not yet in its cgroup
+        return unit_gone(launched["unit"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def cleanup_attempt(path, deadline):
     """Acquiring a freed region is not evidence that its former payload died."""
     status = read(path / "status.json", {})

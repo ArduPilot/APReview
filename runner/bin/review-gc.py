@@ -29,8 +29,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from review_checkout import idle  # noqa: E402
-from review_guardian import alive, scratch_waste  # noqa: E402
-from review_lock import boot_id  # noqa: E402
+from review_guardian import alive, payload_gone, scratch_waste  # noqa: E402
 from review_lock import acquire, canonical, region, try_lock  # noqa: E402
 from review_schema import FILES  # noqa: E402
 from review_store import atomic, digest  # noqa: E402
@@ -195,15 +194,13 @@ def pins_in(data, records):
 
 def cleaned(attempt):
     """Proof the attempt's processes are gone: a terminal status, written only
-    once cleanup found the payload empty, or a launch in an earlier boot,
-    since nothing survives a reboot. A missing status alone proves nothing."""
+    once cleanup found the payload empty; a launch in an earlier boot, since
+    nothing survives a reboot; or, for a guardian that died, systemd's word
+    that its unit is gone. A missing status alone proves nothing."""
     status = load(attempt / "status.json")
     if status and status.get("state") == "terminal":
         return True
-    launch = load(attempt / "launch.json")
-    if launch and launch.get("boot") and launch["boot"] != boot_id():
-        return True
-    return False
+    return payload_gone(attempt)
 
 
 def live(record_path):

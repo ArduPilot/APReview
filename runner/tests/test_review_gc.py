@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 BIN = Path(__file__).resolve().parents[1] / "bin"
 sys.path.insert(0, str(BIN))
@@ -420,6 +421,27 @@ class GC(unittest.TestCase):
         report = self.gc("--apply")
         self.assertTrue((self.data / "pr34599").exists())
         self.assertTrue(report["unresolved"])
+
+    def test_a_guardian_that_died_silently_does_not_stop_collection_for_good(self):
+        from review_lock import boot_id
+        attempt = self.data / "runs" / "followup-1" / "attempts" / "free"
+        (attempt / "status.json").unlink()
+        write(attempt / "launch.json", {"backend": "systemd", "boot": boot_id(), "unit": "review-attempt-x.service"})
+        age_tree(self.data / "runs" / "followup-1")
+        tools = self.root / "tools"
+        # as cron runs it, with nothing to say where the user's systemd is
+        env = {k: v for k, v in os.environ.items() if k not in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")}
+        for state, collected in (("active", False), ("", False), ("inactive", True)):
+            write(tools / "systemctl", '#!/bin/sh\n[ -n "$XDG_RUNTIME_DIR" ] && [ -n "$DBUS_SESSION_BUS_ADDRESS" ] || exit 1\n'
+                                       'echo "$@" >> %s/asked\necho %s\n' % (tools, state))
+            (tools / "systemctl").chmod(0o755)
+            with patch.dict(os.environ, dict(env, PATH="%s:%s" % (tools, os.environ["PATH"])), clear=True):
+                report = self.gc("--apply")
+            self.assertEqual(bool(report["unresolved"]), not collected)
+            self.assertEqual((attempt / "cold-evidence").exists(), not collected)
+            self.assertEqual((self.data / "pr34599").exists(), not collected)
+        for line in (tools / "asked").read_text().splitlines():
+            self.assertIn(" show ", line)               # never stops anything
 
     def test_a_launch_in_an_earlier_boot_is_proof_enough(self):
         attempt = self.data / "runs" / "followup-1" / "attempts" / "free"

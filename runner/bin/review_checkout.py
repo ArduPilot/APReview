@@ -23,14 +23,12 @@ import tempfile
 import time
 import uuid
 
-from review_guardian import alive, cgroup_empty, identity
+from review_guardian import alive, identity, payload_gone
 from review_lock import boot_id
 from review_store import atomic, mkdir, read, unlink
 
 # all that is kept of a git directory between passes
 KEPT = {"index", "modules"}
-# longer than a launch whose controller died can still take to start its unit
-LAUNCH_SECONDS = 120
 CONFIG = """[core]
 \trepositoryformatversion = 0
 \tfilemode = true
@@ -75,16 +73,6 @@ class Flock:
         self.close()
 
 
-def unit_gone(unit):
-    """Whether systemd says a unit has stopped, and so everything in it."""
-    try:
-        done = subprocess.run(["systemctl", "--user", "show", "--property=ActiveState", "--value", "--", unit],
-                              capture_output=True, text=True, timeout=10)
-    except subprocess.SubprocessError:
-        return False
-    return done.returncode == 0 and done.stdout.strip() in ("inactive", "failed")
-
-
 def idle(slot):
     """Whether the last pass to borrow this slot is proved gone. Never stops
     anything: a lease it cannot prove finished keeps the slot."""
@@ -98,21 +86,11 @@ def idle(slot):
         launch = read(attempt / "launch.json")
         if launch is None:
             return not preparing
-        if launch.get("boot") != boot_id():
-            return True
-        status = read(attempt / "status.json", {})
-        if alive(status):
-            return False            # a finished pass's guardian is still tidying the slot
-        if (status.get("state") == "terminal" and status.get("empty")) or read(attempt / "empty.json", {}).get("empty"):
-            return True
-        # a dead guardian: under systemd its payload is exactly its cgroup
-        if launch.get("backend") != "systemd":
+        # until the first status, which is read before anything else is asked,
+        # its launcher may still be about to start it
+        if preparing and launch.get("boot") == boot_id() and not read(attempt / "status.json"):
             return False
-        if status.get("cgroup"):
-            return cgroup_empty(status["cgroup"])
-        # one that died before recording its cgroup
-        return not preparing and time.time() - (attempt / "launch.json").stat().st_mtime > LAUNCH_SECONDS \
-            and unit_gone(launch["unit"])
+        return payload_gone(attempt)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
