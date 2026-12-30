@@ -198,13 +198,14 @@ class GC(unittest.TestCase):
     def test_run_index_invalidates_on_replacement_and_corruption(self):
         run = self.data / "runs/followup-1/run.json"
         index = self.data / "gc/run-metadata.json"
+        write(run, {"created": OLD, "thin": True})
         self.gc("--apply")
         before = json.loads(index.read_text())["runs"]["followup-1"]
         self.assertEqual(before["created"], OLD)
         self.gc("--apply")
         self.assertEqual(json.loads(index.read_text())["runs"]["followup-1"], before)
         size = run.stat().st_size
-        write(run.with_name("new"), {"created": OLD + 1})
+        write(run.with_name("new"), {"created": OLD + 1, "thin": True})
         os.replace(run.with_name("new"), run)           # same size and time, another file
         self.assertEqual(run.stat().st_size, size)
         self.gc("--apply")
@@ -442,6 +443,38 @@ class GC(unittest.TestCase):
             self.assertEqual((self.data / "pr34599").exists(), not collected)
         for line in (tools / "asked").read_text().splitlines():
             self.assertIn(" show ", line)               # never stops anything
+
+    def test_a_finished_run_loses_its_copies_of_the_review_inputs_once(self):
+        run, live = self.data / "runs" / "followup-1", self.data / "runs" / "all-2"
+        candidate = {"pr": "pr:o/r#1", "reason": "new", "diff": "d" * 5000, "thread": ["t"], "configuration": {"a": 1}}
+        record = {"created": OLD, "configuration": {"reference_clones": {"o/r": "/clone"}}, "candidates": [candidate],
+                  "phases": {"labels": {"state": "complete", "snapshots": {"AIReview": [candidate]},
+                                        "outcomes": {"pr:o/r#1": {"review": "accepted", "candidate": candidate}}}}}
+        states = {"pr:o/r#1": {"review": "accepted", "candidate": candidate}}
+        for where in (run, live):
+            write(where / "run.json", dict(record, created=time.time() if where == live else OLD))
+            write(where / "state.json", states)
+        (run / "state.json").write_text('{"pr:o/r#1": {"rev')         # damaged is not empty
+        self.assertEqual(self.gc("--apply")["skipped"]["finished run record"], {"unreadable": 1})
+        self.assertEqual((run / "state.json").read_text(), '{"pr:o/r#1": {"rev')
+        self.assertIn("diff", (run / "run.json").read_text())
+        write(run / "state.json", states)
+        report = self.gc()
+        self.assertEqual(report["removed"]["finished run record"]["entries"], 1)
+        self.assertIn("diff", (run / "run.json").read_text())
+        report = self.gc("--apply")
+        self.assertGreater(report["removed"]["finished run record"]["bytes"], 14000)
+        kept, states_kept = (json.loads((run / name).read_text()) for name in ("run.json", "state.json"))
+        light = {"pr": "pr:o/r#1", "reason": "new"}
+        self.assertEqual(kept, dict(record, candidates=[light], thin=True, phases={
+            "labels": {"state": "complete", "snapshots": {"AIReview": [light]}, "outcomes": {"pr:o/r#1": {"review": "accepted"}}}}))
+        self.assertEqual(states_kept, {"pr:o/r#1": {"review": "accepted", "candidate": light}})
+        self.assertAlmostEqual((run / "run.json").stat().st_mtime, OLD, places=2)
+        # one that may yet be resumed keeps them
+        self.assertEqual(json.loads((live / "state.json").read_text()), states)
+        inode = (run / "run.json").stat().st_ino
+        self.assertNotIn("finished run record", self.gc("--apply")["removed"])
+        self.assertEqual((run / "run.json").stat().st_ino, inode)
 
     def test_a_launch_in_an_earlier_boot_is_proof_enough(self):
         attempt = self.data / "runs" / "followup-1" / "attempts" / "free"

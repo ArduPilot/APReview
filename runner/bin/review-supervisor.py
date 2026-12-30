@@ -17,6 +17,7 @@ from review_lock import account_slot, acquire, canonical, permit, try_lock
 from review_schema import FILES, read_result
 from review_store import Store, StubAdapter, atomic, delivery_id, digest, mkdir, read
 import review_metrics
+import review_run
 from review_discovery import Discovery, LABELS
 from review_github import GitHub, RateLimited
 from review_delivery import Delivery
@@ -66,21 +67,14 @@ FAILURE_BACKOFF_CALL = 3600
 WALL = {"primary": 5400, "cold": 1800, "validation": 1800, "reconciliation": 2700}
 
 
-# What a phase snapshot keeps of a candidate: which PR, at what head, and how
-# it was classified - not its review inputs, which are in the run's candidates
-# and each claim's bundle. Copied once per discovery mode, the inputs were 22 MB
-# of an empty run's 37 MB run.json and all of its 23 MB summary.json.
-SNAPSHOT_INPUTS = ("configuration", "thread", "diff", "previous_comment", "previous_section", "rules")
-
-
 def snapshot(rows):
-    return [{k: v for k, v in row.items() if k not in SNAPSHOT_INPUTS} for row in rows]
+    """What a phase keeps of its candidates: not their review inputs, which
+    are in the run's candidates and each claim's bundle."""
+    return [review_run.light(row) for row in rows]
 
 
 def summary_states(states):
-    """PR states as a summary carries them: without the claimed candidate,
-    which is the review inputs again - a megabyte for a PR with a large diff.
-    state.json keeps it for resume."""
+    """PR states as a summary carries them: without the claimed candidate."""
     return {pr: {k: v for k, v in state.items() if k != "candidate"} for pr, state in states.items()}
 
 
@@ -165,7 +159,7 @@ class Supervisor:
         self.children = []
         self.next_claim = {}
         self.backoff = {}
-        self.config = read(self.directory / "run.json")
+        self.config = review_run.unpacked(read(self.directory / "run.json"))
         self.initial = (candidates, self.configuration.get("admission", admission), wall, request, mode,
                         self.configuration.get("pool_size", pool_size),
                         self.configuration.get("permit_timeout", permit_timeout))
@@ -229,7 +223,10 @@ class Supervisor:
             "observation": self.store.ticket(),
         }
         self.presentation()
-        atomic(self.directory / "run.json", self.config)
+        self.save_config()
+
+    def save_config(self, finished=False):
+        atomic(self.directory / "run.json", review_run.packed(self.config, finished))
 
     def project(self, candidate, phase, generation=None):
         """Note what this run has seen or done of a PR, for the pages listing
@@ -340,10 +337,12 @@ class Supervisor:
                         state[receipt["kind"]] = receipt.get("state")
             except Exception as error:      # one PR's records do not stop the run
                 print("save: %s receipts unreadable: %s" % (pr, str(error)[:200]), file=sys.stderr)
-        changed = digest(self.states) != self.saved_state
+        states = review_run.light_states(self.states)
+        now_digest = digest(states)
+        changed = now_digest != self.saved_state
         if changed:
-            atomic(self.directory / "state.json", self.states)
-            self.saved_state = digest(self.states)
+            atomic(self.directory / "state.json", states)
+            self.saved_state = now_digest
         if changed or force or now - self.last_summary >= 30:
             self.last_summary = now
             debts, damaged = [], []
@@ -1185,7 +1184,7 @@ class Supervisor:
         self.config["candidates"] = sorted(
             merged.values(), key=lambda row: (row["created_at"], row["pr"])
         )
-        atomic(self.directory / "run.json", self.config)
+        self.save_config()
         # only now, with the followup's candidates durable in this run, may
         # the window advance past what it looked at
         started = getattr(self.discovery, "followup_started", None)
@@ -1321,7 +1320,7 @@ class Supervisor:
             self.lock.close()
             return 75
         try:
-            self.config = read(self.directory / "run.json")
+            self.config = review_run.unpacked(read(self.directory / "run.json"))
             self.states = read(self.directory / "state.json", {})
             self.initialize()
             atomic(self.directory / "controller.json", dict(identity(), schema=1, run=self.run_id))
@@ -1374,7 +1373,7 @@ class Supervisor:
                         if phase["state"] != "complete":
                             phase.update(state="complete", outcomes=dict(self.states))
                         phase["summaries"] = self.phase_summaries(phase)
-                    atomic(self.directory / "run.json", self.config)
+                    self.save_config(finished=True)
                     self.record(wait=5, final=True)
                     break
                 for child in self.children:

@@ -222,6 +222,8 @@ class DiscoveryContract(unittest.TestCase):
         self.assertEqual(c["ci"]["head"], c["head"])
         self.assertEqual(c["ci"]["state"], "none")
         self.assertIn("ArduPilot house rules do not apply", c["rules"])
+        # not a copy: run.json stores the run's own once
+        self.assertIs(c["configuration"], self.config)
         self.assertTrue(c["post"])
         # a Monday: AIReview has its dated copy only on a call day
         self.assertEqual(c["destinations"], ["page:review/DevCallReviews/AIReview/devcall_pr_reviews.html"])
@@ -2408,7 +2410,7 @@ class PhaseController(unittest.TestCase):
                 for row in rows:
                     self.assertEqual(row["pr"], PR)
                     self.assertEqual(row["classification"], "REVIEW")
-                    for field in self.supervisor.SNAPSHOT_INPUTS:
+                    for field in self.supervisor.review_run.INPUTS:
                         self.assertNotIn(field, row)
         summary = read(directory / "summary.json")
         self.assertEqual(set(summary["phases"]), set(run["phases"]))
@@ -2421,7 +2423,10 @@ class PhaseController(unittest.TestCase):
                 for pr, state in outcome["outcomes"].items():
                     self.assertNotIn("candidate", state)
                     self.assertEqual(state["review"], run["phases"][name]["summaries"][mode]["outcomes"][pr]["review"])
-        self.assertIn("candidate", read(directory / "state.json")[PR])
+        for kept in (read(directory / "state.json")[PR]["candidate"], *run["candidates"]):
+            self.assertEqual(kept["pr"], PR)
+            self.assertFalse(set(kept) & set(self.supervisor.review_run.INPUTS))
+        self.assertTrue(run["thin"])
         self.assertNotIn("candidate", summary["prs"][PR])
         self.assertEqual(summary["phases"]["labels"]["summaries"]["AIReview"]["classification"]["REVIEW"], 1)
 

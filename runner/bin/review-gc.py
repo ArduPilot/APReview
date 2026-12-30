@@ -5,7 +5,8 @@ An attempt directory is pinned while any PR's claim names it (carried passes
 are copied from it at promotion), or while its run is still live. Unpinned
 attempts of finished runs lose their evidence and build trees but keep the
 records the dashboard and audits read. Runs older than OLD_RUN_DAYS keep only
-their summaries. A finished run that launched no attempt goes after
+their summaries. A finished run's own files lose their copies of what it
+reviewed. A finished run that launched no attempt goes after
 EMPTY_RUN_DAYS, except the newest of its kind. An unpinned attempt whose
 payload is proved gone loses its scratch within the hour, except files its
 result cites; that needs no idle moment. Anything at the
@@ -31,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from review_checkout import idle  # noqa: E402
 from review_guardian import alive, payload_gone, scratch_waste  # noqa: E402
 from review_lock import acquire, canonical, region, try_lock  # noqa: E402
+from review_run import light_states, packed  # noqa: E402
 from review_schema import FILES  # noqa: E402
 from review_store import atomic, digest  # noqa: E402
 
@@ -245,7 +247,7 @@ def run_facts(record):
         return None
     if created is not None and type(created) not in (int, float):
         return None
-    facts = dict(created=created, references=sorted(set(clones.values())))
+    facts = dict(created=created, references=sorted(set(clones.values())), thin=record.get("thin") is True)
     try:
         digest(facts)                           # the index must be able to hold it
         float(created or 0)
@@ -265,6 +267,7 @@ class GC:
         self.removed = {}
         self.skipped = {}
         self.created = {}           # when each run began, from its record
+        self.thinned = set()        # runs whose record has no review inputs left
         self.unreadable = set()     # runs whose record cannot be read: never expired or trimmed
 
     def begin(self):
@@ -428,6 +431,8 @@ class GC:
                 item = dict(key=key, **facts)
             entries[run.parent.name] = item
             self.created[run.parent] = item["created"]
+            if item.get("thin"):
+                self.thinned.add(run.parent)
             references.update(map(Path, item["references"]))
         if self.apply and entries != old["runs"]:
             self.keep(index, dict(runs=entries, digest=digest(entries)))
@@ -486,6 +491,34 @@ class GC:
             return "recent"
         return None
 
+    def thin(self, run):
+        """Drop the review inputs from a finished run's own files: tens of
+        megabytes that only resuming it could need."""
+        if load(run / "summary.json", {}).get("state") != "complete":
+            return
+        # one that cannot be read is not one that is empty
+        record, states = load(run / "run.json"), load(run / "state.json")
+        if not isinstance(record, dict) or not isinstance(states, dict):
+            self.skip("finished run record", "unreadable")
+            return
+        try:
+            # run.json last: it says the work is done
+            for path, value in ((run / "state.json", light_states(states)), (run / "run.json", packed(record, True))):
+                if not path.exists():
+                    continue
+                before = path.stat()
+                if self.apply:
+                    atomic(path, value)
+                    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    size = path.stat().st_size
+                else:
+                    size = len(json.dumps(value))
+                r = self.removed.setdefault("finished run record", [0, 0, 0])
+                r[0] += path.name == "run.json"
+                r[2] += before.st_size - size
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            self.skip("finished run record", "not rewritten: %s" % type(error).__name__)
+
     def attempts(self, pins, processes):
         if (self.data / "runs").is_symlink():
             self.skip("attempt evidence", "runs is a symlink")
@@ -518,6 +551,8 @@ class GC:
                 if not held:
                     self.remove("expired run", run)
                     continue
+            if run not in self.thinned and self.created.get(run):
+                self.thin(run)
             for attempt in attempts:
                 if self.orphan(attempt, pins, processes):
                     self.remove("orphan attempt", attempt)
