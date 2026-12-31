@@ -109,9 +109,10 @@ One cutover for pages, with nothing running and the maintenance lock held.
    its side files and `retired/` first, or it deletes them as litter after two
    days.
 
-The old receipt ledger is left alone at this step. Once nothing refers to its
-page receipts it is rebuilt offline without them: Codex's audit kept about
-126,000 of 5.7 million.
+The old receipt ledger is left alone at this step. Nothing refers to its page
+receipts afterwards, and `review-shrink-receipts.py` drops them. On a copy of
+blu6's store of 31 December that left 25,096 of 5.93 million rows, 30 MB of
+3.8 GB, in 39 s.
 
 Rehearse on a copy with sending disabled before touching blu6. Done on
 30 December: 40,311 journals and 10,403 outbox entries became 25 pages and
@@ -126,6 +127,9 @@ they were shown over, and by later runs' notes on an earlier day's page.
 
 **Rollback:** move the directories back and mark every page for refresh. The
 GitHub records never moved, so no comment can be posted twice by going back.
+Once `review-shrink-receipts.py` has run, the old code would also upload its
+pages again. Never put its copy of the ledger back over a newer one: comments
+posted since would be posted again.
 
 **Loss of `state.db`:** the drain stops and says so. The database is backed up
 daily; a sweep then corrects whatever changed since.
