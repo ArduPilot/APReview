@@ -111,11 +111,12 @@ takes. Exclusion sets are built after those locks are held, never before.
 
 *Status 2026-11-05:* implemented (397abdf), Codex reviewed twice; owner
 records of any kind, not only the PR region, still pin.
+*Changed 2027-01-01:* the two-day wait is gone. It held over 400 GB, and
+nothing reads an accepted pass's uncited scratch.
 
 `review-gc.py` `finished_scratch`: an attempt named only by a claim whose
-generation is accepted (`current.generation >= claim.generation`) and that
-finished over `PINNED_SCRATCH_DAYS = 2` days ago loses its `scratch_waste()`,
-as unpinned attempts do. The claim's `status` stays `active` after
+generation is accepted (`current.generation >= claim.generation`) loses its
+`scratch_waste()`, as unpinned attempts do. The claim's `status` stays `active` after
 acceptance, so the test is reachability of the generation, not the status
 field. A claim whose generation is not yet current (active, prepared,
 deferred) keeps everything. The rule keeps the PR lock and the re-read of the

@@ -570,22 +570,34 @@ class GC(unittest.TestCase):
         self.assertTrue((attempt / "scratch" / "build" / "big.o").exists())
         self.assertIn("named by a claim", report["skipped"]["finished scratch"])
 
-    def test_scratch_of_an_accepted_claim_goes_after_two_days(self):
+    def test_scratch_of_an_accepted_claim_goes_at_once(self):
         results = self.data / "results" / "o" / "r" / "2"
-        old = self.finished("accepted-old")
-        recent = self.finished("accepted-recent")
-        os.utime(old / "status.json", (time.time() - 3 * 86400,) * 2)
-        os.utime(recent / "status.json", (time.time() - 86400,) * 2)
+        attempt = self.finished("accepted")
+        os.utime(attempt / "status.json")       # it ended just now
         # the claim stays active after promotion: the generation decides
         write(results / "claim.json", {"generation": 4, "status": "active",
-                                       "attempts": [str(old), str(recent)], "selected": {}})
+                                       "attempts": [str(attempt)], "selected": {"cold": str(attempt)}})
+        write(results / "current", {"generation": 3, "digest": "d"})
+        self.gc("--apply")
+        self.assertTrue((attempt / "scratch" / "build" / "big.o").exists())
         write(results / "current", {"generation": 4, "digest": "d"})
-        report = self.gc("--apply")
-        self.assertFalse((old / "scratch" / "build").exists())
-        self.assertTrue((old / "scratch" / "logs" / "cited.txt").exists())
-        self.assertTrue((old / "evidence" / "e.txt").exists())
-        self.assertTrue((recent / "scratch" / "build" / "big.o").exists())
-        self.assertIn("named by a claim", report["skipped"]["finished scratch"])
+        self.gc("--apply")
+        self.assertFalse((attempt / "scratch" / "build").exists())
+        self.assertFalse((attempt / "scratch" / "logs" / "other.log").exists())
+        # what a later claim carrying the pass reads
+        for kept in ("scratch/logs/cited.txt", "evidence/e.txt", "job.json", "status.json", "cold.json"):
+            self.assertTrue((attempt / kept).exists(), kept)
+
+    def test_scratch_stays_when_acceptance_cannot_be_told(self):
+        results = self.data / "results" / "o" / "r" / "2"
+        attempt = self.finished("unknown")
+        write(results / "claim.json", {"generation": 4, "attempts": [str(attempt)], "selected": {}})
+        for current in (None, "{not json", "{}", "[]", '{"generation": null}'):
+            if current is not None:
+                (results / "current").write_text(current)
+            report = self.gc("--apply")
+            self.assertTrue((attempt / "scratch" / "build" / "big.o").exists(), current)
+            self.assertIn("named by a claim", report["skipped"]["finished scratch"])
 
     def test_scratch_of_an_unpromoted_claim_stays(self):
         results = self.data / "results" / "o" / "r" / "2"

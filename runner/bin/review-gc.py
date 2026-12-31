@@ -7,11 +7,12 @@ attempts of finished runs lose their evidence and build trees but keep the
 records the dashboard and audits read. Runs older than OLD_RUN_DAYS keep only
 their summaries. A finished run's own files lose their copies of what it
 reviewed. A finished run that launched no attempt goes after
-EMPTY_RUN_DAYS, except the newest of its kind. An unpinned attempt whose
-payload is proved gone loses its scratch within the hour, except files its
-result cites; that needs no idle moment. Anything at the
-top of the store that the store does not own is litter from passes told to work "under REVIEW_DATA"; it goes once it
-is quiet, unless a live process is using it.
+EMPTY_RUN_DAYS, except the newest of its kind. An attempt whose payload is
+proved gone loses its scratch, except files its result cites, once no claim
+names it or the claim that does is accepted; that needs no idle moment.
+Anything at the top of the store that the store does not own is litter from
+passes told to work "under REVIEW_DATA"; it goes once it is quiet, unless a
+live process is using it.
 
 Receipts, state.db and generations are never touched here.
 
@@ -63,8 +64,6 @@ KEEP = PROOFS | METRICS | {"payload.log", *FILES.values()}
 EVIDENCE_DAYS = 2
 LITTER_DAYS = 2
 SCRATCH_DAYS = 7
-# an accepted claim keeps its attempts' build trees this long after they end
-PINNED_SCRATCH_DAYS = 2
 OLD_RUN_DAYS = 30
 # an hourly sweep that finds nothing to review leaves a run record each time
 EMPTY_RUN_DAYS = 1
@@ -568,11 +567,11 @@ class GC:
                         self.remove("old run" if old else "attempt evidence", entry)
 
     def finished_scratch(self, processes):
-        """Build trees in attempts whose payload is proved gone and that no
-        claim names. Later passes read an attempt's directory only through
-        its PR's claim, so this needs no idle moment: holding the PR's lock
-        keeps that claim from naming the attempt while it is cut. Files the
-        result cites stay: promotion copies them."""
+        """Build trees in attempts whose payload is proved gone, unless a
+        claim not yet accepted names them. Later passes read an attempt's
+        directory only through its PR's claim, so this needs no idle moment:
+        holding the PR's lock keeps that claim from naming the attempt while
+        it is cut. Files the result cites stay: promotion copies them."""
         if (self.data / "runs").is_symlink():
             self.skip("finished scratch", "runs is a symlink")
             return
@@ -621,7 +620,7 @@ class GC:
                 if real in owned or real in pins_in(self.data, [self.data / "owners" / (str(region(pr)) + ".json")]):
                     self.skip("finished scratch", "named by a claim")
                     continue
-                if real in pins_in(self.data, [results / "claim.json"]) and not self.accepted_long_ago(results, attempt):
+                if real in pins_in(self.data, [results / "claim.json"]) and not self.accepted(results):
                     self.skip("finished scratch", "named by a claim")
                     continue
                 waste = scratch_waste(attempt)
@@ -634,20 +633,15 @@ class GC:
                 if lock:
                     lock.close()
 
-    def accepted_long_ago(self, results, attempt):
-        """The claim naming this attempt reached a promoted generation (its
-        status stays active after promotion, so the generation decides) and
-        the attempt ended days ago. A later claim carrying the pass reads
-        only its job, status, result and cited files, which stay."""
-        claim = load(results / "claim.json")
-        current = load(results / "current")
+    def accepted(self, results):
+        """The PR's claim reached a promoted generation (its status stays
+        active after promotion, so the generation decides). The generation
+        has its own copy of the cited files, and a later claim carrying a
+        pass reads only its job, status, result and cited files, which stay."""
         try:
-            if current["generation"] < claim["generation"]:
-                return False
-            ended = (attempt / "status.json").stat().st_mtime
-        except (OSError, KeyError, TypeError):
+            return load(results / "current")["generation"] >= load(results / "claim.json")["generation"]
+        except (KeyError, TypeError):
             return False
-        return ended < self.now - PINNED_SCRATCH_DAYS * 86400
 
     def litter(self, processes):
         cutoff = self.now - LITTER_DAYS * 86400
