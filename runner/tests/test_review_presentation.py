@@ -51,6 +51,17 @@ class Presentation(unittest.TestCase):
             self.assertIn("RESOLVED, STILL OPEN or DISPUTED", texts["primary"], variant)
             self.assertEqual("25,000 characters" in texts["primary"], variant == "v4-paging", variant)
 
+    def test_only_passes_given_a_base_tree_are_told_of_one(self):
+        from review_inference import WITH_BASE
+        for variant in ("v1", "v2-schema", "v3-files", "v4-paging"):
+            for kind, text in rp.prompts(variant).items():
+                self.assertIn("Build in the supplied worktree itself", text, (variant, kind))
+                self.assertEqual("$REVIEW_BASE is" in text, kind in WITH_BASE, (variant, kind))
+                # a comparison must not run one side's build twice, nor an experiment's as the PR's
+                self.assertIn("by full path", text, (variant, kind))
+                self.assertIn("rebuild before testing the PR's own code again", text, (variant, kind))
+                self.assertNotIn("> <path>` before", text, (variant, kind))
+
     def test_every_variant_posts_comments_as_grouped_findings(self):
         for variant in ("v1", "v2-schema", "v3-files", "v4-paging"):
             text = rp.prompts(variant)["reconciliation"]

@@ -514,6 +514,128 @@ class Checkouts(unittest.TestCase):
             prepare(self.store, self.attempt(), dict(repository=REPO, head="f" * 40, provider="claude"), config)
         self.assertTrue(idle(self.store.root / "checkouts/owner__repo/0"))
 
+    def with_base(self, head, base):
+        attempt, deadline = self.attempt(), time.monotonic() + 30
+        slot, lock = take(self.store, REPO, head, attempt, deadline)
+        with lock:
+            reused = checkout(slot, self.reference, head, deadline)
+        job = dict(worktree=str(slot / "wt"), reference_clone=str(self.reference), head=head,
+                   checkout=dict(slot=str(slot), attempt=str(attempt), reused=reused, base=base))
+        populate(job)
+        return job, dict(job, worktree=str(slot / "base"), head=base)
+
+    def test_a_base_tree_is_kept_and_cleaned_as_the_head_is(self):
+        job, base = self.with_base(self.new, self.old)
+        self.assertClean(job, "two", "two")
+        self.assertClean(base, "one", "one")
+        tree = Path(base["worktree"])
+        same = (tree / "same").stat().st_ino
+        (tree / "text").write_text("edited")
+        (tree / "modules/child/code").write_text("edited")
+        (tree / "built").write_text("x")
+        self.assertClean(job, "two", "two")         # nothing is shared but objects
+        finish(job)
+        self.assertFalse((tree / "built").exists())
+        again, base = self.with_base(self.old, self.new)
+        self.assertEqual(base["worktree"], str(tree))
+        self.assertClean(again, "one", "one")
+        self.assertClean(base, "two", "two")
+        self.assertEqual((tree / "same").stat().st_ino, same)
+
+    def test_a_base_that_cannot_be_made_leaves_an_empty_directory(self):
+        job, base = self.with_base(self.new, self.old)
+        tree = Path(base["worktree"])
+        same = (tree / "same").stat().st_ino
+        finish(job)
+        job, _ = self.with_base(self.new, "f" * 40)
+        self.assertClean(job, "two", "two")
+        self.assertEqual(list(tree.iterdir()), [])
+        finish(job)
+        job, _ = self.with_base(self.new, "f" * 40)
+        self.assertEqual(list(tree.iterdir()), [])
+        finish(job)
+        job, base = self.with_base(self.new, self.old)
+        self.assertClean(base, "one", "one")
+        self.assertEqual((tree / "same").stat().st_ino, same)       # the files were kept meanwhile
+
+    def test_a_base_missing_a_submodule_commit_does_not_fail_the_pass(self):
+        with patch.object(review_checkout.Submodules, "obtain", lambda self, *a: self.top.name != "base"):
+            job, base = self.with_base(self.new, self.old)
+        self.assertClean(job, "two", "two")
+        self.assertEqual(list(Path(base["worktree"]).iterdir()), [])
+
+    def test_a_base_cut_short_is_mended_by_the_next_pass(self):
+        with patch.object(review_checkout.Submodules, "run", autospec=True,
+                          side_effect=lambda tree, run=review_checkout.Submodules.run:
+                          (_ for _ in ()).throw(KeyboardInterrupt()) if tree.top.name == "base" else run(tree)):
+            with self.assertRaises(KeyboardInterrupt):
+                self.with_base(self.new, self.old)
+        release(self.store.root / "checkouts/owner__repo/0", self.root / "attempts" / str(self.count))
+        job, base = self.with_base(self.new, self.old)
+        self.assertEqual(Path(base["worktree"]).parent.name, "0")
+        self.assertClean(job, "two", "two")
+        self.assertClean(base, "one", "one")
+
+    def test_a_pass_without_a_base_between_two_with_one(self):
+        job, base = self.with_base(self.new, self.old)
+        (Path(base["worktree"]) / "text").write_text("edited")
+        finish(job)
+        plain = self.borrow(self.new)
+        self.assertEqual(plain["worktree"], job["worktree"])
+        self.assertClean(plain, "two", "two")
+        finish(plain)
+        job, base = self.with_base(self.new, self.old)
+        self.assertClean(job, "two", "two")
+        self.assertClean(base, "one", "one")
+
+    def test_all_of_a_base_shares_one_time_limit(self):
+        seen = []
+        before = time.monotonic()
+        with patch.object(review_checkout, "checkout", lambda *a, **k: seen.append(a[3])), \
+                patch.object(review_checkout, "Submodules", lambda *a: seen.append(a[4]) or self.fail("past it")):
+            review_checkout.populate_base(self.root, self.reference, self.old, ())
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0], seen[1])
+        self.assertLessEqual(seen[0], time.monotonic() + review_checkout.BASE_SECONDS)
+        self.assertGreaterEqual(seen[0], before + review_checkout.BASE_SECONDS)
+        # and the limit is obeyed: a git that hangs is stopped, and the pass goes on
+        with patch.object(review_checkout, "BASE_SECONDS", 0), \
+                patch("review_checkout.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 1)) as run:
+            review_checkout.populate_base(self.root, self.reference, self.old, ())
+        self.assertEqual(run.call_args.kwargs["timeout"], 1)
+        self.assertEqual(list((self.root / "base").iterdir()), [])
+
+    def test_cleaning_never_reaches_a_repository_further_up(self):
+        self.git(self.root, "init", "-q")
+        (self.root / "precious").write_text("x")
+        job, base = self.with_base(self.new, "f" * 40)
+        (Path(job["worktree"]) / ".git").unlink()
+        (Path(base["worktree"]) / "own").write_text("x")
+        finish(job)
+        self.assertTrue((self.root / "precious").exists())
+        self.assertTrue((Path(base["worktree"]) / "own").exists())
+
+    def test_only_passes_that_build_get_a_base_tree(self):
+        from review_inference import prepare
+        config = dict(reference_clones={REPO: str(self.reference)}, prompts=dict.fromkeys(
+            ("primary", "cold", "validation", "reconciliation"), "text"), presentation="v4-paging",
+            providers={"claude": dict(account="a", home="/h", model="m", effort="e", permission_mode="p")})
+        for kind, merge_base, expected in (("primary", self.old, True), ("reconciliation", self.old, True),
+                                           ("cold", self.old, False), ("validation", self.old, False),
+                                           ("primary", self.new, False), ("primary", None, False)):
+            with self.subTest(kind=kind, merge_base=merge_base), \
+                    patch("review_inference.render_inputs") as render:
+                path = self.attempt()
+                job = dict(repository=REPO, head=self.new, merge_base=merge_base, provider="claude", kind=kind,
+                           env={"REVIEW_ROOT": str(self.root / "root"), "REVIEW_BASE": "/a/stray/one"})
+                prepare(self.store, path, job, config)
+                render.assert_called_once()
+                base = str(Path(job["checkout"]["slot"]) / "base")
+                self.assertEqual(job["env"]["REVIEW_BASE"], base if expected else "")
+                self.assertEqual(base in job["cli_command"], expected)
+                from review_inference import base_lines
+                self.assertEqual(len(base_lines(job)), int(expected))
+
     def test_a_shadow_pass_gets_paths_of_its_own(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location("shadow_paths", BIN / "review-shadow.py")

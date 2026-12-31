@@ -210,6 +210,17 @@ removes one unused for a week. The slot's own directory level keeps `autotest.py
 and the `autotest.lck` in it — private to the pass. Sibling checkouts sharing a parent serialise on one lock,
 however well their networks are isolated.
 
+**Passes that build get the merge base too**, in `base/` (with `base-git/`) of the same
+slot, prepared the same way before the model starts and named by `$REVIEW_BASE`: the
+primary and reconciliation passes. They used to copy the tree into scratch for each
+variant and each test, which was the largest share of what blu6 wrote to disk; one pass
+made 122 copies. A base that cannot be prepared (a submodule commit gone upstream, say)
+leaves `base/` empty and the pass goes on without it. The prompts ask for builds in the
+two trees and a run directory per test: SITL and `autotest.py` keep their state in the
+directory they are started from. A few tests must start from the top of the tree instead,
+and run there alone. `PATH` has only the head's tools, so the base's are run by full path.
+Preparing the base may take at most five minutes of the pass's time.
+
 **Never `--uds`.** AF_UNIX changes the SITL anti-lag throttle from 1024 to 65536
 bytes of outqueue, so tests behave differently from what the PR author sees. The
 Claude passes' prompts say so (the Codex passes run sandboxed with no network and

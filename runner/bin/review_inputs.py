@@ -275,7 +275,7 @@ def result_files(name, result, source):
             "results/%s.md" % name: "\n".join(lines) + "\n"}
 
 
-def render(path, job, result_file, runner_fields, check_command, describe, skeleton):
+def render(path, job, result_file, runner_fields, check_command, describe, skeleton, base_lines=()):
     """{relative name: text} of every input file, README.md last."""
     kind = job["kind"]
     files = {"facts.md": facts(job, runner_fields), "schema.md": describe(kind),
@@ -306,6 +306,7 @@ def render(path, job, result_file, runner_fields, check_command, describe, skele
              "Paths:", "",
              "- job directory (REVIEW_JOB_DIR): %s" % path,
              "- the PR at its pinned head %s: %s" % (str(job.get("head", "?"))[:12], job.get("worktree", "%s/wt" % path)),
+             *base_lines,
              "- scratch for builds and temporary files (REVIEW_SCRATCH): %s/scratch" % path,
              "- your retained evidence: %s/evidence; cite it as evidence/<name>, relative to the job directory" % path,
              "- the result to write: %s" % result_file, "",

@@ -9,7 +9,10 @@ reference clone's own submodules, so nothing is stored twice and a commit
 fetched for one slot is there for all. Settings, hooks and refs are the
 slot's own, written again for each pass, so nothing a pass or waf does to
 them reaches another. Only the index is kept: from it git knows which files
-differ, and writes just those."""
+differ, and writes just those.
+
+A pass that builds also gets base, with base-git: the merge base, checked out
+the same way, so that comparing before and after needs no copy of the tree."""
 
 import fcntl
 import hashlib
@@ -29,6 +32,9 @@ from review_store import atomic, mkdir, read, unlink
 
 # all that is kept of a git directory between passes
 KEPT = {"index", "modules"}
+# a slot's trees: the files and their git directory
+HEAD, BASE = ("wt", "git"), ("base", "base-git")
+BASE_SECONDS = 300          # all the time a base may take out of its pass's own
 CONFIG = """[core]
 \trepositoryformatversion = 0
 \tfilemode = true
@@ -299,13 +305,14 @@ def place(slot, worktree, gitdir, source, url, commit, deadline, fds=()):
             print("checkout: %s written afresh: %s" % (worktree, str(error)[:200]), file=sys.stderr, flush=True)
 
 
-def checkout(slot, reference, head, deadline, fds=()):
-    """The slot's top level at head; populate() does the submodules."""
+def checkout(slot, reference, head, deadline, fds=(), tree=HEAD):
+    """A tree's top level at a commit; populate() does the submodules."""
     source = repository(Path(reference))
+    owner = slot if tree == HEAD else slot / tree[0]
     # a PR's commit is on no branch there: without a ref, gc could take it from under the pass
-    git(shared(source), ["update-ref", "refs/apreview-slot/" + hashlib.sha256(os.path.realpath(slot).encode()).hexdigest()[:16],
+    git(shared(source), ["update-ref", "refs/apreview-slot/" + hashlib.sha256(os.path.realpath(owner).encode()).hexdigest()[:16],
                          head], deadline)
-    return place(slot, slot / "wt", slot / "git", source, origin(source) or str(reference), head, deadline, fds)
+    return place(slot, slot / tree[0], slot / tree[1], source, origin(source) or str(reference), head, deadline, fds)
 
 
 def origin(repo):
@@ -353,13 +360,14 @@ def submodules(worktree, parent, deadline):
 
 
 class Submodules:
-    """Every submodule of one slot, at any depth, at its pinned commit."""
-    def __init__(self, slot, reference, others):
+    """Every submodule of one tree, at any depth, at its pinned commit."""
+    def __init__(self, slot, reference, others, tree=HEAD, deadline=None):
         self.slot, self.reference = slot, Path(reference)
+        self.top, self.gitdir = slot / tree[0], slot / tree[1]
         self.clones = {}            # other reference clones, by the URL they are of
         self.others = [Path(c) for c in others if c and Path(c) != self.reference and Path(c).is_dir()]
         self.missing, self.failure = [], None
-        self.deadline = time.monotonic() + 600
+        self.deadline = deadline or time.monotonic() + 600
 
     def clone_of(self, url):
         from review_inference import url_forms
@@ -442,7 +450,7 @@ class Submodules:
                 config.write("[submodule %s]\n\tactive = true\n\turl = %s\n" % (quoted(name), quoted(link)))
         for path, commit, name, link in found:
             target = worktree / path
-            relative = target.relative_to(self.slot / "wt")
+            relative = target.relative_to(self.top)
             try:
                 repo = self.source(relative, parent, name, link)
                 if not self.obtain(repo, commit, link):
@@ -456,7 +464,7 @@ class Submodules:
     def run(self):
         from review_inference import MissingSubmodules
         source = repository(self.reference)
-        self.fill(self.slot / "wt", self.slot / "git", source, origin(source) or str(self.reference))
+        self.fill(self.top, self.gitdir, source, origin(source) or str(self.reference))
         # what upstream refused is worth telling the author whatever else failed
         if self.missing:
             raise MissingSubmodules(self.missing)
@@ -469,16 +477,39 @@ def populate(job, others=()):
     slot = Path(job["checkout"]["slot"])
     Submodules(slot, job["reference_clone"], others).run()
     atomic(slot / "state.json", {"head": job["head"]})
+    if job["checkout"].get("base"):
+        populate_base(slot, job["reference_clone"], job["checkout"]["base"], others)
+
+
+def populate_base(slot, reference, commit, others):
+    """The merge base beside the head. A pass can do without it, so failure
+    leaves an empty directory, which its inputs explain."""
+    base, unready = slot / BASE[0], slot / "base-unready"
+    deadline = time.monotonic() + BASE_SECONDS
+    try:
+        if os.path.lexists(unready):        # from a pass this failed for: git mends it
+            aside(slot, base)
+            os.rename(unready, base)
+        checkout(slot, reference, commit, deadline, tree=BASE)
+        Submodules(slot, reference, others, BASE, deadline).run()
+    except Exception as error:
+        print("checkout: no base tree: %s" % str(error)[:300], file=sys.stderr, flush=True)
+        if os.path.lexists(base):
+            os.rename(base, unready)
+        mkdir(base)
 
 
 def finish(job):
     """After a pass: drop its build output and give the slot back."""
     slot = Path(job["checkout"]["slot"])
     with Flock(slot / "lock", time.monotonic() + 30) as lock:
-        try:
-            git(["-C", str(slot / "wt")], ["clean", "-ffdxq"], time.monotonic() + 300, pass_fds=(lock.fd,))
-        except (OSError, subprocess.SubprocessError):
-            pass                    # the next pass cleans again
+        for tree in (slot / HEAD[0], slot / BASE[0]):
+            if not (tree / ".git").exists():
+                continue            # git would look for a repository further up
+            try:
+                git(["-C", str(tree)], ["clean", "-ffdxq"], time.monotonic() + 300, pass_fds=(lock.fd,))
+            except (OSError, subprocess.SubprocessError):
+                pass                # the next pass cleans again
         for old in slot.glob("old-*"):
             try:
                 delete(old)

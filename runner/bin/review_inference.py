@@ -15,6 +15,8 @@ from review_store import atomic, mkdir
 BIN = Path(__file__).resolve().parent
 COMMANDS = BIN.parents[1] / "commands"
 PROMPTS = dict(primary="primary", cold="cold", validation="validate", reconciliation="reconcile")
+# the passes that build and test; the others almost never compare builds
+WITH_BASE = ("primary", "reconciliation")
 
 
 def prepare(store, path, job, config):
@@ -44,6 +46,8 @@ def _prepare(store, path, job, config):
             with borrowed:
                 reused = review_checkout.checkout(slot, reference, job["head"], deadline, fds=(lock.fd, borrowed.fd))
             job["checkout"] = dict(slot=str(slot), attempt=str(path), reused=reused)
+            if job.get("kind") in WITH_BASE and job.get("merge_base") not in (None, "", job["head"]):
+                job["checkout"]["base"] = job["merge_base"]
             configure_attempt(store, path, job, config)
         except BaseException:
             review_checkout.release(slot, path)
@@ -88,6 +92,9 @@ def configure_attempt(store, path, job, config):
     env.setdefault("CCACHE_DIR", str(cache.parent / "ccache"))
     for name in ("venvs", "uv", "pip", "npm"):
         mkdir(cache / name)
+    base = base_tree(job)
+    # empty, not absent: the guardian adds this to whatever it inherited
+    env["REVIEW_BASE"] = str(base) if base else ""
     env["REVIEW_DATA"] = str(store.root)
     env["REVIEW_HEAVY_SIZE"] = str(config.get("heavy_size", 4))
     env["REVIEW_HEAVY_WAIT"] = str(config.get("permit_timeout", 120))
@@ -113,7 +120,8 @@ def configure_attempt(store, path, job, config):
     else:
         prompt += "Schema validator: " + str(BIN / "review_schema.py") + "\n"
     prompt += "Repository house rules:\n" + job.get("rules", "")
-    grants = list(dict.fromkeys([str(path), str(worktree), *provider.get("granted_directories", [])]))
+    grants = list(dict.fromkeys([str(path), str(worktree), *([str(base)] if base else []),
+                                 *provider.get("granted_directories", [])]))
     if job["provider"] == "claude":
         command = [
             "claude",
@@ -163,6 +171,19 @@ def configure_attempt(store, path, job, config):
     job["command"] = [sys.executable, str(BIN / "review_inference.py")]
 
 
+def base_tree(job):
+    """Where the pass's checkout of the merge base is, if it gets one."""
+    checkout = job.get("checkout") or {}
+    return Path(checkout["slot"]) / review_checkout.BASE[0] if checkout.get("base") else None
+
+
+def base_lines(job):
+    """The base tree as the inputs' README describes it."""
+    base = base_tree(job)
+    return ["- its merge base %s, to build and compare with (REVIEW_BASE; empty if it could not be prepared): %s"
+            % (job["checkout"]["base"][:12], base)] if base else []
+
+
 def check_command(result_file):
     return "python3 %s check %s" % (BIN / "review_schema.py", result_file)
 
@@ -208,6 +229,7 @@ def schema_inputs(path, job, result_file):
              "Paths:", "",
              "- job directory (REVIEW_JOB_DIR): %s" % path,
              "- the PR at its pinned head %s: %s" % (job.get("head", "?")[:12], job.get("worktree", path / "wt")),
+             *base_lines(job),
              "- scratch for builds and temporary files (REVIEW_SCRATCH): %s" % (path / "scratch"),
              "- your retained evidence: %s; cite it as evidence/<name>, relative to the job directory"
              % (path / "evidence"),
@@ -243,7 +265,7 @@ def render_inputs(path, job, result_file, renderer):
         import review_inputs
         import review_schema
         files = review_inputs.render(path, job, result_file, RUNNER_FIELDS, check_command,
-                                     review_schema.describe, review_schema.skeleton)
+                                     review_schema.describe, review_schema.skeleton, base_lines(job))
     files["manifest.json"] = json.dumps(dict(renderer=renderer, files={
         name: hashlib.sha256(text.encode()).hexdigest() for name, text in sorted(files.items())}), indent=1) + "\n"
     staging = path / ("inputs.tmp-%d" % os.getpid())
