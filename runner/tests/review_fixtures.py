@@ -17,8 +17,12 @@ PR = "pr:owner/repo#1"
 
 
 def workspace(case):
-    Path("/data/review/supervisor-tests").mkdir(parents=True, exist_ok=True)
-    root = Path(tempfile.mkdtemp(prefix="core-", dir="/data/review/supervisor-tests"))
+    # /data/review by default, for a box that has it (/tmp may be RAM there);
+    # anywhere else REVIEW_TEST_DIR must be set, as CI sets it, and as the
+    # other tests already read it
+    base = Path(os.environ.get("REVIEW_TEST_DIR", "/data/review")) / "supervisor-tests"
+    base.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="core-", dir=base))
     case.addCleanup(shutil.rmtree, root, True)
     return root
 
